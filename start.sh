@@ -1,18 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")"
+# Always switch to the folder containing start.sh, regardless of caller CWD
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
 PORT=8000
+SERVER_SCRIPT="src/httprd.py"
+UI_FILE="src/index.html"
 OS_NAME="$(uname -s)"
 
 echo ""
 echo "================================================================"
 echo "  VS Code Remote Screen — One-Command Setup & Launcher"
 echo "================================================================"
+echo "  Project folder: $SCRIPT_DIR"
 echo ""
 
-# 1. Check if Python 3 is installed
-if command -v python3 >/dev/null 2>&1; then
+# 0. Verify required project files are present
+if [[ ! -f "$SERVER_SCRIPT" ]]; then
+    echo "[ERROR] Server script not found: $SCRIPT_DIR/$SERVER_SCRIPT"
+    echo "        Make sure you extracted the entire repository, including the src/ folder."
+    exit 1
+fi
+if [[ ! -f "$UI_FILE" ]]; then
+    echo "[ERROR] Web UI file not found: $SCRIPT_DIR/$UI_FILE"
+    echo "        Make sure src/index.html is present inside the repository folder."
+    exit 1
+fi
+
+# 1. Check if Python 3.8+ is installed
+if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >/dev/null 2>&1; then
     PYTHON_CMD="python3"
 elif command -v python >/dev/null 2>&1 && python -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >/dev/null 2>&1; then
     PYTHON_CMD="python"
@@ -28,7 +46,7 @@ else
             exit 1
         fi
     else
-        echo "[ERROR] Python 3 is not installed. Please install python3 and python3-venv using your package manager."
+        echo "[ERROR] Python 3.8+ is not installed. Please install python3 and python3-venv using your package manager."
         exit 1
     fi
 fi
@@ -43,13 +61,13 @@ else
 fi
 
 VENV_PYTHON=".venv/bin/python"
-echo "      Installing dependencies (requirements.txt + wakepy + python-dotenv)..."
+echo "      Installing dependencies (requirements.txt)..."
 "$VENV_PYTHON" -m pip install --upgrade pip --quiet
-"$VENV_PYTHON" -m pip install -r requirements.txt wakepy python-dotenv --quiet
+"$VENV_PYTHON" -m pip install -r requirements.txt --quiet
 
-# 3. Run first-time password wizard (hidden input saved to .env)
+# 3. Run first-time password wizard (hidden input saved to .env in repo root)
 echo "[3/5] Checking password configuration..."
-"$VENV_PYTHON" httprd.py --setup-password-only "$@"
+"$VENV_PYTHON" "$SERVER_SCRIPT" --setup-password-only "$@"
 
 # 4. Print OS Power Settings checklist and offer to open settings window
 echo ""
@@ -70,12 +88,12 @@ fi
 # 5. Check for VS Code CLI (code)
 echo ""
 if command -v code >/dev/null 2>&1; then
-    echo "[5/5] VS Code detected! Opening workspace (auto-starts server on port ${PORT})..."
+    echo "[5/5] VS Code detected! Opening workspace (auto-starts $SERVER_SCRIPT on port ${PORT})..."
     echo "      Next: In VS Code 'Ports' tab, right-click port ${PORT} -> Port Visibility -> Public."
-    code .
+    code "$SCRIPT_DIR"
 else
     echo "[5/5] VS Code (code command) not found. Starting server directly on port ${PORT}..."
     echo "      Open http://localhost:${PORT} in your browser."
     echo "      Tip: Run \"./start.sh --reset-password\" anytime to change your password."
-    exec "$VENV_PYTHON" httprd.py --port "$PORT" "$@"
+    exec "$VENV_PYTHON" "$SERVER_SCRIPT" --port "$PORT" "$@"
 fi
