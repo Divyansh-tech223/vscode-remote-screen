@@ -1,0 +1,6 @@
+aiohttp
+pyautogui
+Pillow
+mss
+wakepy
+python-dotenv
