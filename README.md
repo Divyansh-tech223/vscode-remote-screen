@@ -45,6 +45,19 @@ Double-click `start.bat` or run in Command Prompt / PowerShell (works from any w
 start.bat
 ```
 
+#### If Windows 11 Smart App Control Blocks `start.bat`
+If Windows shows **"Smart App Control blocked a file that may be unsafe"** when downloading the ZIP from GitHub, **do not turn off Smart App Control permanently**. Use either option below:
+
+- **Option A — Unblock the file (recommended):**
+  1. Right-click `start.bat` → **Properties** → check **Unblock** → **OK** *(or right-click the downloaded `.zip` and check **Unblock** before extracting)*.
+  2. Or open PowerShell in the extracted folder and run:
+     ```powershell
+     Unblock-File -Path .\start.bat
+     ```
+- **Option B — Run from Command Prompt:**
+  1. Open the extracted folder in File Explorer, click the address bar, type `cmd`, and press **Enter**.
+  2. Run `start.bat` in the Command Prompt window.
+
 ### macOS / Linux
 Make the launcher executable once, then run it (works from any working directory):
 
