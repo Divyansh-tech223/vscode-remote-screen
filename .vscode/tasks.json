@@ -4,17 +4,20 @@
     {
       "label": "Start VS Code Remote Screen (Port 8000)",
       "type": "shell",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
       "windows": {
         "command": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
-        "args": ["${workspaceFolder}\\httprd.py", "--port", "8000"]
+        "args": ["${workspaceFolder}\\src\\httprd.py", "--port", "8000"]
       },
       "osx": {
         "command": "${workspaceFolder}/.venv/bin/python",
-        "args": ["${workspaceFolder}/httprd.py", "--port", "8000"]
+        "args": ["${workspaceFolder}/src/httprd.py", "--port", "8000"]
       },
       "linux": {
         "command": "${workspaceFolder}/.venv/bin/python",
-        "args": ["${workspaceFolder}/httprd.py", "--port", "8000"]
+        "args": ["${workspaceFolder}/src/httprd.py", "--port", "8000"]
       },
       "isBackground": true,
       "runOptions": {
