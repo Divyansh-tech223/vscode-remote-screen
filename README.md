@@ -28,6 +28,7 @@ vscode-remote-screen/
 - **Hidden Terminal Password Setup**: On first run (or with `--reset-password`), prompts in your terminal using `getpass` (typed characters stay hidden), stores your password locally in `.env` in the repo root (git-ignored), and enforces it on both the web UI and WebSocket streams.
 - **One-Command Setup & Launcher (`start.bat` / `start.sh`)**: Always switches to the repository folder first (`pushd "%~dp0"` on Windows, `SCRIPT_DIR` on macOS/Linux), verifies `src/httprd.py` and `src/index.html` exist, checks for Python 3.8+ (auto-installing Python 3.12 via `winget` on Windows or `brew` on macOS if missing), creates `.venv`, installs `requirements.txt`, runs the password wizard, prints your OS power checklist, and opens VS Code with `.vscode/tasks.json` auto-starting port `8000`.
 - **Safe Idle Standby (0% Capture CPU, No Lockouts)**: Tracks active authenticated viewers. After **60 seconds** with 0 viewers, screen capture pauses completely on an `asyncio.Event` (0% capture CPU) while **keeping `wakepy` active** and **not** forcing display-off or Power Saver — preventing Windows Modern Standby lockouts and frozen `mss` captures when reconnecting. Users who want aggressive power saving can opt in with `--standby-display-off` and/or `--standby-power-saver`.
+- **Windows System Audio Loopback (`/connect_audio_ws`)**: Streams host output audio via `pyaudiowpatch` (WASAPI loopback, no virtual audio cable needed) as lean 24 kHz mono PCM16 (~48 KB/s) only while unmuted. Click **🔇 Audio** in the top-right HUD toolbar in Chrome to enable sound (0% audio CPU while muted or if unavailable; never blocks video).
 - **Safe Logging & Auth**: Uses timing-safe `hmac.compare_digest` checks, HttpOnly session cookies, and strips query strings from terminal request logs so passwords are never printed.
 
 ---
@@ -135,6 +136,30 @@ With VS Code Port Forwarding set to **Public**, you can reach your host computer
 > **Tip:** To also connect inside your local home Wi-Fi without VS Code, visit `http://<HOST_LOCAL_IP>:8000` in your browser.
 
 ---
+
+
+---
+
+## Hitting 30+ FPS (Dev Tunnel vs. LAN vs. Sunshine/Moonlight)
+
+v6.0 replaces the old 1-in-flight ACK loop (which capped FPS at `1000 / RTT_ms` ≈ 5 FPS over a 200ms VS Code dev tunnel) with a **pipelined credit-based sliding window** (`Win: Auto`, 2–6 frames in flight), **drop-stale-frames rendering**, a **48×27 thumbnail hash** (400× less CPU than hashing raw 720p frames), **`4:2:0` chroma subsampling**, optional **`simplejpeg`** acceleration, and a **`Gaming 30`** preset (`960×540`, Q40, `NEAREST` resize, skip diff).
+
+Realistic expectations by connection type:
+
+| Connection | Expected FPS | Latency | Best For |
+| --- | --- | --- | --- |
+| **VS Code Dev Tunnel** (TCP relay) | **~15–30+ FPS** *(depending on relay bandwidth)* | ~80–200 ms | Turn-based, strategy, indie games, remote desktop |
+| **Home Wi-Fi / LAN** (`http://<IP>:8000`) | **30–60 FPS** | ~10–35 ms | Most casual & action games |
+| **Sunshine + Moonlight / Parsec** *(hardware H.264/HEVC over UDP)* | **60 FPS** | **~10–30 ms** | Fast shooters & competitive gaming |
+
+### Optional 3–6× Faster JPEG Encoding
+`requirements.txt` stays lightweight so `start.bat` always installs cleanly. For extra encoding speed (if you have prebuilt wheels for your Python version), run inside `.venv`:
+
+```bat
+.venv\Scripts\python.exe -m pip install simplejpeg numpy
+```
+
+`src/httprd.py` automatically detects `simplejpeg` (`fastdct=True`, `4:2:0`) and falls back to Pillow `4:2:0` JPEG if not installed.
 
 ## Security Notes
 

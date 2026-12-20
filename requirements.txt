@@ -4,3 +4,4 @@ Pillow
 mss
 wakepy
 python-dotenv
+pyaudiowpatch; sys_platform == "win32"

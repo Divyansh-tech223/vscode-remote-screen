@@ -14,11 +14,12 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-VERSION = '5.2-no-lockout'
+VERSION = '6.0-30fps-pipeline'
 
 import os
 import sys
 import json
+import array
 import time
 import uuid
 import hmac
@@ -52,6 +53,21 @@ try:
     import mss
 except ImportError:
     mss = None
+
+try:
+    import simplejpeg
+except ImportError:
+    simplejpeg = None
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+try:
+    import pyaudiowpatch as pyaudio_loopback
+except ImportError:
+    pyaudio_loopback = None
 
 try:
     from dotenv import load_dotenv, set_key
@@ -214,8 +230,9 @@ active_sessions: Set[str] = set()
 # Webapp
 app: aiohttp.web.Application
 
-# Power manager instance
+# Power manager & audio loopback streamer instances
 power_manager = None
+audio_streamer = None
 
 
 def now_str() -> str:
@@ -739,11 +756,50 @@ async def get__connect_input_ws(request: aiohttp.web.Request) -> aiohttp.web.Str
     return ws
 
 
+# Frame protocol constants (v6.0 pipelined credit-based streaming)
+FRAME_FLAG_FAST_RESIZE = 0x01   # Use NEAREST instead of BILINEAR (~4x faster CPU resize)
+FRAME_FLAG_SKIP_DIFF   = 0x02   # Skip ImageChops diff (faster for gaming/full-screen motion)
+FRAME_FLAG_USE_420     = 0x04   # Force 4:2:0 chroma subsampling (smaller, faster JPEG)
+MAX_PIPELINE_CREDITS   = 6      # Hard cap on in-flight frames to prevent tunnel bloat
+PACKET_FRAME_LEGACY    = 0x02
+PACKET_FRAME_TELEMETRY = 0x07
+
+
+def _encode_jpeg_fast(image: PIL.Image.Image, quality: int, buf: BytesIO) -> bytes:
+    """
+    Encode RGB PIL Image to JPEG using simplejpeg (libjpeg-turbo, 3-6x faster)
+    when available, otherwise Pillow with explicit 4:2:0 subsampling.
+    """
+    if simplejpeg is not None and np is not None:
+        try:
+            arr = np.asarray(image, dtype=np.uint8)
+            return simplejpeg.encode_jpeg(
+                arr,
+                quality=quality,
+                colorspace='RGB',
+                colorsubsampling='420',
+                fastdct=True,
+            )
+        except Exception:
+            pass
+    image.save(fp=buf, format='JPEG', quality=quality, subsampling=2, optimize=False)
+    return buf.getvalue()
+
+
+def _fast_frame_hash(image: PIL.Image.Image) -> bytes:
+    """Tiny 48x27 thumbnail blake2b hash (~400x faster than hashing full 1280x720 RGB bytes)."""
+    thumb = image.resize((48, 27), PIL.Image.NEAREST)
+    return hashlib.blake2b(thumb.tobytes(), digest_size=12).digest()
+
+
 def _capture_and_encode_frame(
     fullscreen: bool,
     req_w: int,
     req_h: int,
     quality: int,
+    flags: int,
+    extended: bool,
+    seq: int,
     last_frame: Optional[PIL.Image.Image],
     last_hash: Optional[bytes],
     last_vw: int,
@@ -753,129 +809,137 @@ def _capture_and_encode_frame(
     buf: BytesIO,
 ):
     """
-    Capture, smart-downscale, hash-skip identical frames, and JPEG-encode
-    in the capture worker thread (zero asyncio loop blocking).
+    Capture, fast-resize, lightweight hash-skip, and JPEG-encode in the capture
+    worker thread. Returns exact capture & encode timing telemetry for the HUD.
     """
-    # Clamp requested viewport against configured server cap (still respects smaller client presets)
     target_w = max(1, min(req_w, args.max_width))
     target_h = max(1, min(req_h, args.max_height))
     q = max(10, min(95, quality))
+    fast_resize = bool(flags & FRAME_FLAG_FAST_RESIZE)
+    skip_diff = bool(flags & FRAME_FLAG_SKIP_DIFF)
 
+    t0 = time.perf_counter()
     image = _grab_screen(fullscreen)
     rw, rh = image.width, image.height
 
     if image.width > target_w or image.height > target_h:
-        image.thumbnail((target_w, target_h), DOWNSAMPLE)
+        resample = PIL.Image.NEAREST if fast_resize else DOWNSAMPLE
+        image.thumbnail((target_w, target_h), resample)
+    t1 = time.perf_counter()
+    cap_ms = min(65535, int((t1 - t0) * 1000))
 
-    # Fast hash check to skip JPEG encoding & ImageChops when the screen is idle
-    frame_hash = hashlib.blake2b(image.tobytes(), digest_size=12).digest()
+    frame_hash = _fast_frame_hash(image)
 
-    buf.seek(0)
-    buf.truncate(0)
-    buf.write(encode_int8(0x02))
-    buf.write(encode_int16(rw))
-    buf.write(encode_int16(rh))
+    def _header(frame_type: int) -> bytearray:
+        hdr = bytearray()
+        if extended:
+            hdr.extend(encode_int8(PACKET_FRAME_TELEMETRY))
+            hdr.extend(encode_int8(seq & 0xFF))
+            hdr.extend(encode_int16(cap_ms))
+            # placeholder for enc_ms (filled after encode)
+            hdr.extend(encode_int16(0))
+        else:
+            hdr.extend(encode_int8(PACKET_FRAME_LEGACY))
+        hdr.extend(encode_int16(rw))
+        hdr.extend(encode_int16(rh))
+        hdr.extend(encode_int8(frame_type))
+        return hdr
+
+    def _patch_enc_ms(hdr: bytearray, enc_ms: int) -> bytes:
+        if extended:
+            v = min(65535, enc_ms)
+            hdr[4] = v & 0xFF
+            hdr[5] = (v >> 8) & 0xFF
+        return bytes(hdr)
 
     force_full = (
-        last_frame is None
+        skip_diff
+        or last_frame is None
         or last_vw != target_w
         or last_vh != target_h
         or last_frame.size != image.size
         or partial_count >= MIN_PARTIAL_FRAMES_BEFORE_FULL_REPAINT
     )
 
-    if not force_full and frame_hash == last_hash:
-        buf.write(encode_int8(0x00))
+    # Idle screen shortcut (0 JPEG encode CPU)
+    if (not skip_diff or last_hash is not None) and (
+        last_frame is not None
+        and last_vw == target_w
+        and last_vh == target_h
+        and last_frame.size == image.size
+        and frame_hash == last_hash
+        and partial_count < MIN_PARTIAL_FRAMES_BEFORE_FULL_REPAINT
+    ):
+        hdr = _header(0x00)
         return (
-            buf.getvalue(),
-            rw,
-            rh,
-            last_frame,
-            last_hash,
-            target_w,
-            target_h,
-            partial_count,
-            empty_count + 1,
+            _patch_enc_ms(hdr, 0),
+            rw, rh, last_frame, last_hash, target_w, target_h,
+            partial_count, empty_count + 1,
         )
 
+    buf.seek(0)
+    buf.truncate(0)
+
     if force_full:
-        buf.write(encode_int8(0x01))
-        image.save(fp=buf, format='JPEG', quality=q, optimize=False)
+        te0 = time.perf_counter()
+        jpeg_bytes = _encode_jpeg_fast(image, q, buf)
+        enc_ms = int((time.perf_counter() - te0) * 1000)
+        hdr = _header(0x01)
         return (
-            buf.getvalue(),
-            rw,
-            rh,
-            image,
-            frame_hash,
-            target_w,
-            target_h,
-            0,
-            0,
+            _patch_enc_ms(hdr, enc_ms) + jpeg_bytes,
+            rw, rh, image, frame_hash, target_w, target_h,
+            0, 0,
         )
 
     diff_bbox = PIL.ImageChops.difference(last_frame, image).getbbox()
     if diff_bbox is None:
-        buf.write(encode_int8(0x00))
+        hdr = _header(0x00)
         return (
-            buf.getvalue(),
-            rw,
-            rh,
-            last_frame,
-            frame_hash,
-            target_w,
-            target_h,
-            partial_count,
-            empty_count + 1,
+            _patch_enc_ms(hdr, 0),
+            rw, rh, last_frame, frame_hash, target_w, target_h,
+            partial_count, empty_count + 1,
         )
 
-    # If the dirty region covers >65% of the frame, send a full frame directly (cheaper & cleaner)
     dx = diff_bbox[2] - diff_bbox[0]
     dy = diff_bbox[3] - diff_bbox[1]
     if dx * dy >= 0.65 * image.width * image.height:
-        buf.write(encode_int8(0x01))
-        image.save(fp=buf, format='JPEG', quality=q, optimize=False)
+        te0 = time.perf_counter()
+        jpeg_bytes = _encode_jpeg_fast(image, q, buf)
+        enc_ms = int((time.perf_counter() - te0) * 1000)
+        hdr = _header(0x01)
         return (
-            buf.getvalue(),
-            rw,
-            rh,
-            image,
-            frame_hash,
-            target_w,
-            target_h,
-            0,
-            0,
+            _patch_enc_ms(hdr, enc_ms) + jpeg_bytes,
+            rw, rh, image, frame_hash, target_w, target_h,
+            0, 0,
         )
 
-    buf.write(encode_int8(0x02))
-    buf.write(encode_int16(diff_bbox[0]))
-    buf.write(encode_int16(diff_bbox[1]))
+    te0 = time.perf_counter()
     cropped = image.crop(diff_bbox)
-    cropped.save(fp=buf, format='JPEG', quality=q, optimize=False)
+    jpeg_bytes = _encode_jpeg_fast(cropped, q, buf)
+    enc_ms = int((time.perf_counter() - te0) * 1000)
+    hdr = _header(0x02)
+    hdr.extend(encode_int16(diff_bbox[0]))
+    hdr.extend(encode_int16(diff_bbox[1]))
     return (
-        buf.getvalue(),
-        rw,
-        rh,
-        image,
-        frame_hash,
-        target_w,
-        target_h,
-        partial_count + 1,
-        0,
+        _patch_enc_ms(hdr, enc_ms) + jpeg_bytes,
+        rw, rh, image, frame_hash, target_w, target_h,
+        partial_count + 1, 0,
     )
 
 
 async def get__connect_view_ws(request: aiohttp.web.Request) -> aiohttp.web.StreamResponse:
     """
-    WebSocket endpoint for low-latency, ACK-paced binary JPEG frame stream.
+    WebSocket endpoint for pipelined credit-based binary JPEG streaming (v6.0).
+    Supports both:
+      - Extended 9-byte 0x01 requests (sliding window + flags + target_fps + seq -> 0x07 response)
+      - Legacy 6-byte 0x01 requests (1-in-flight ACK -> 0x02 response)
     """
-
     role = _check_access_role(request)
     access = role in ('control', 'view')
 
     print(f'[{ now_str() }] { request.remote } { request.method } [{ "VIEW" if access else "NO ACCESS" }] { request.path }')
 
     _enable_tcp_nodelay(request)
-    # Disable per-message deflate: JPEGs are already compressed, deflate wastes CPU & adds latency
     ws = aiohttp.web.WebSocketResponse(compress=False, max_msg_size=4 * 1024 * 1024)
     await ws.prepare(request)
 
@@ -890,77 +954,337 @@ async def get__connect_view_ws(request: aiohttp.web.Request) -> aiohttp.web.Stre
     loop = asyncio.get_running_loop()
     buffer = BytesIO()
 
-    async def async_worker():
+    # Shared sliding-window credit state between receiver and frame producer
+    state = {
+        'credits': 0,
+        'req_w': args.max_width,
+        'req_h': args.max_height,
+        'quality': DEFAULT_QUALITY,
+        'flags': FRAME_FLAG_USE_420,
+        'target_fps': 30,
+        'extended': False,
+        'seq': 0,
+    }
+    credit_event = asyncio.Event()
+    stop_event = asyncio.Event()
+
+    async def frame_producer():
         last_frame = None
         last_hash = None
-        partial_frames_since_last_full_repaint = 0
-        empty_frames_since_last_full_repaint = 0
+        partial_count = 0
+        empty_count = 0
         viewport_width = 0
         viewport_height = 0
+        next_frame_at = 0.0
 
         try:
-            async for msg in ws:
-                if msg.type == aiohttp.WSMsgType.BINARY:
-                    try:
-                        if len(msg.data) < 6:
-                            continue
-                        packet_type = decode_int8(msg.data[0:1])
-                        payload = msg.data[1:]
+            while not stop_event.is_set() and not ws.closed:
+                if state['credits'] <= 0:
+                    credit_event.clear()
+                    if state['credits'] <= 0:
+                        await credit_event.wait()
+                        continue
 
-                        # Strictly 1 frame per client request (ACK-paced backpressure, zero queue buildup)
-                        if packet_type == 0x01:
-                            if power_manager is not None and not power_manager.active_event.is_set():
-                                await power_manager.active_event.wait()
-                                # Force a fresh full frame immediately after resuming from idle standby
-                                last_frame = None
-                                last_hash = None
+                if power_manager is not None and not power_manager.active_event.is_set():
+                    await power_manager.active_event.wait()
+                    last_frame = None
+                    last_hash = None
+                    continue
 
-                            req_w = decode_int16(payload[0:2])
-                            req_h = decode_int16(payload[2:4])
-                            quality = decode_int8(payload[4:5])
+                # Smooth target FPS pacing (never burns CPU beyond requested FPS)
+                fps = max(1, min(60, state['target_fps']))
+                now = time.perf_counter()
+                if now < next_frame_at:
+                    await asyncio.sleep(next_frame_at - now)
+                next_frame_at = max(time.perf_counter(), next_frame_at) + (1.0 / fps)
 
-                            (
-                                mbytes,
-                                rw,
-                                rh,
-                                last_frame,
-                                last_hash,
-                                viewport_width,
-                                viewport_height,
-                                partial_frames_since_last_full_repaint,
-                                empty_frames_since_last_full_repaint,
-                            ) = await loop.run_in_executor(
-                                _capture_executor,
-                                _capture_and_encode_frame,
-                                args.fullscreen,
-                                req_w,
-                                req_h,
-                                quality,
-                                last_frame,
-                                last_hash,
-                                viewport_width,
-                                viewport_height,
-                                partial_frames_since_last_full_repaint,
-                                empty_frames_since_last_full_repaint,
-                                buffer,
-                            )
+                # Consume 1 credit and snapshot latest desired params
+                state['credits'] = max(0, state['credits'] - 1)
+                req_w = state['req_w']
+                req_h = state['req_h']
+                quality = state['quality']
+                flags = state['flags']
+                extended = state['extended']
+                seq = state['seq']
 
-                            global real_width, real_height
-                            real_width, real_height = rw, rh
+                (
+                    mbytes, rw, rh, last_frame, last_hash,
+                    viewport_width, viewport_height, partial_count, empty_count,
+                ) = await loop.run_in_executor(
+                    _capture_executor,
+                    _capture_and_encode_frame,
+                    args.fullscreen,
+                    req_w, req_h, quality, flags, extended, seq,
+                    last_frame, last_hash, viewport_width, viewport_height,
+                    partial_count, empty_count, buffer,
+                )
 
-                            await ws.send_bytes(mbytes)
-                    except Exception:
-                        traceback.print_exc()
-                elif msg.type == aiohttp.WSMsgType.ERROR:
-                    print(f'ws connection closed with exception { ws.exception() }')
+                global real_width, real_height
+                real_width, real_height = rw, rh
+
+                if ws.closed:
+                    break
+                await ws.send_bytes(mbytes)
+        except asyncio.CancelledError:
+            pass
         except Exception:
             traceback.print_exc()
 
+    producer_task = asyncio.create_task(frame_producer())
+
     try:
-        await async_worker()
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.BINARY:
+                try:
+                    if len(msg.data) < 6:
+                        continue
+                    packet_type = decode_int8(msg.data[0:1])
+                    if packet_type == 0x01:
+                        payload = msg.data[1:]
+                        state['req_w'] = decode_int16(payload[0:2])
+                        state['req_h'] = decode_int16(payload[2:4])
+                        state['quality'] = decode_int8(payload[4:5])
+                        if len(payload) >= 8:
+                            state['extended'] = True
+                            state['flags'] = decode_int8(payload[5:6])
+                            state['target_fps'] = max(1, min(60, decode_int8(payload[6:7])))
+                            state['seq'] = decode_int8(payload[7:8])
+                        else:
+                            state['extended'] = False
+                        # Bound credits so stale frames never pile up on slow links
+                        state['credits'] = min(MAX_PIPELINE_CREDITS, state['credits'] + 1)
+                        credit_event.set()
+                except Exception:
+                    traceback.print_exc()
+            elif msg.type == aiohttp.WSMsgType.ERROR:
+                print(f'ws connection closed with exception { ws.exception() }')
+    except Exception:
+        traceback.print_exc()
     finally:
+        stop_event.set()
+        credit_event.set()
+        producer_task.cancel()
         if power_manager is not None:
             power_manager.client_disconnected(client_id)
+
+    return ws
+
+
+# ---------------------------------------------------------------------------
+# System Audio Loopback Streamer (Windows WASAPI, 0% CPU when no listeners)
+# ---------------------------------------------------------------------------
+
+AUDIO_TARGET_RATE = 24000
+AUDIO_CHUNK_MS = 40  # 40ms frames -> low latency (~48 KB/s mono PCM16)
+AUDIO_PACKET_PCM16 = 0x04
+AUDIO_PACKET_CONFIG = 0x05
+AUDIO_PACKET_ERROR = 0x06
+
+
+def _downsample_to_mono_pcm16(raw_bytes: bytes, src_rate: int, src_channels: int, target_rate: int = AUDIO_TARGET_RATE) -> bytes:
+    """Convert raw int16 interleaved PCM bytes to mono PCM16 at target_rate using fast stdlib array ops."""
+    samples = array.array('h')
+    samples.frombytes(raw_bytes)
+    if src_channels < 1:
+        src_channels = 1
+    total_frames = len(samples) // src_channels
+    if total_frames == 0:
+        return b''
+
+    # Compute mono mixdown
+    if src_channels == 1:
+        mono = samples[:total_frames]
+    elif src_channels == 2:
+        mono = array.array('h', ((samples[i * 2] + samples[i * 2 + 1]) >> 1 for i in range(total_frames)))
+    else:
+        mono = array.array('h', (sum(samples[i * src_channels:(i + 1) * src_channels]) // src_channels for i in range(total_frames)))
+
+    # Integer ratio decimation (e.g., 48000 -> 24000 = step 2) or nearest-neighbor resample
+    if src_rate == target_rate:
+        return mono.tobytes()
+    if src_rate > target_rate and src_rate % target_rate == 0:
+        step = src_rate // target_rate
+        return mono[::step].tobytes()
+    out_len = max(1, int(total_frames * target_rate / src_rate))
+    out = array.array('h', (mono[min(total_frames - 1, int(i * total_frames / out_len))] for i in range(out_len)))
+    return out.tobytes()
+
+
+class AudioLoopbackStreamer:
+    """
+    Captures Windows system output audio via WASAPI loopback (pyaudiowpatch) in a
+    dedicated background thread ONLY when >= 1 authenticated audio client is attached.
+    Uses bounded drop-oldest queues so slow dev tunnels never accumulate audio lag.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._clients: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = {}
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.available = (pyaudio_loopback is not None)
+        self.last_error = '' if self.available else 'pyaudiowpatch not installed (Windows WASAPI loopback required)'
+
+    def register(self, client_id: str, loop: asyncio.AbstractEventLoop) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=4)
+        with self._lock:
+            self._clients[client_id] = (loop, q)
+            should_start = (self._thread is None or not self._thread.is_alive())
+            if should_start and self.available:
+                self._stop_event.clear()
+                self._thread = threading.Thread(target=self._capture_loop, name='httprd-audio', daemon=True)
+                self._thread.start()
+        return q
+
+    def unregister(self, client_id: str) -> None:
+        with self._lock:
+            self._clients.pop(client_id, None)
+            if not self._clients:
+                self._stop_event.set()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._clients.clear()
+            self._stop_event.set()
+
+    def _broadcast(self, packet: bytes) -> None:
+        with self._lock:
+            targets = list(self._clients.values())
+        for loop, q in targets:
+            def _push(queue=q, data=packet):
+                if queue.full():
+                    try:
+                        queue.get_nowait()  # drop oldest chunk to keep latency low
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    queue.put_nowait(data)
+                except asyncio.QueueFull:
+                    pass
+            try:
+                loop.call_soon_threadsafe(_push)
+            except RuntimeError:
+                pass
+
+    def _capture_loop(self) -> None:
+        pa = None
+        stream = None
+        try:
+            pa = pyaudio_loopback.PyAudio()
+            wasapi_info = pa.get_host_api_info_by_type(pyaudio_loopback.paWASAPI)
+            default_speakers = pa.get_device_info_by_index(wasapi_info['defaultOutputDevice'])
+            loopback_dev = None
+            if not default_speakers.get('isLoopbackDevice'):
+                for candidate in pa.get_loopback_device_info_generator():
+                    if default_speakers['name'] in candidate['name']:
+                        loopback_dev = candidate
+                        break
+            else:
+                loopback_dev = default_speakers
+
+            if loopback_dev is None:
+                self.last_error = 'No WASAPI loopback output device found.'
+                print(f'[{now_str()}] [AUDIO] {self.last_error}')
+                self._broadcast(encode_int8(AUDIO_PACKET_ERROR) + json.dumps({'error': self.last_error}).encode('utf-8'))
+                return
+
+            src_rate = int(loopback_dev['defaultSampleRate'])
+            src_channels = max(1, int(loopback_dev['maxInputChannels']))
+            frames_per_buf = max(256, int(src_rate * AUDIO_CHUNK_MS / 1000))
+
+            print(
+                f'[{now_str()}] [AUDIO] Loopback started: {loopback_dev["name"]} '
+                f'({src_rate}Hz {src_channels}ch -> {AUDIO_TARGET_RATE}Hz mono PCM16)'
+            )
+
+            stream = pa.open(
+                format=pyaudio_loopback.paInt16,
+                channels=src_channels,
+                rate=src_rate,
+                frames_per_buffer=frames_per_buf,
+                input=True,
+                input_device_index=loopback_dev['index'],
+            )
+
+            while not self._stop_event.is_set():
+                try:
+                    raw = stream.read(frames_per_buf, exception_on_overflow=False)
+                except Exception as exc:
+                    print(f'[{now_str()}] [AUDIO] Read warning: {exc}')
+                    time.sleep(0.02)
+                    continue
+                if not raw:
+                    continue
+                mono_pcm = _downsample_to_mono_pcm16(raw, src_rate, src_channels, AUDIO_TARGET_RATE)
+                if mono_pcm:
+                    self._broadcast(encode_int8(AUDIO_PACKET_PCM16) + mono_pcm)
+        except Exception as exc:
+            self.last_error = str(exc)
+            print(f'[{now_str()}] [AUDIO] Loopback unavailable: {exc}')
+            self._broadcast(encode_int8(AUDIO_PACKET_ERROR) + json.dumps({'error': self.last_error}).encode('utf-8'))
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            if pa is not None:
+                try:
+                    pa.terminate()
+                except Exception:
+                    pass
+            print(f'[{now_str()}] [AUDIO] Loopback stopped (0 listeners).')
+
+
+async def get__connect_audio_ws(request: aiohttp.web.Request) -> aiohttp.web.StreamResponse:
+    """
+    WebSocket endpoint for low-latency system audio loopback (24kHz mono PCM16).
+    """
+    role = _check_access_role(request)
+    access = role in ('control', 'view')
+
+    print(f'[{ now_str() }] { request.remote } { request.method } [{ "AUDIO" if access else "NO ACCESS" }] { request.path }')
+
+    _enable_tcp_nodelay(request)
+    ws = aiohttp.web.WebSocketResponse(compress=False, max_msg_size=512 * 1024)
+    await ws.prepare(request)
+
+    if not access:
+        await ws.close(code=4001, message=b'Unauthorized')
+        return ws
+
+    if audio_streamer is None or not audio_streamer.available:
+        msg = audio_streamer.last_error if audio_streamer is not None else 'Audio streamer disabled.'
+        await ws.send_bytes(encode_int8(AUDIO_PACKET_ERROR) + json.dumps({'error': msg}).encode('utf-8'))
+        await ws.close(code=4002, message=b'Audio unavailable')
+        return ws
+
+    loop = asyncio.get_running_loop()
+    client_id = f'audio-{uuid.uuid4().hex[:8]}'
+    await ws.send_bytes(
+        encode_int8(AUDIO_PACKET_CONFIG)
+        + json.dumps({'sampleRate': AUDIO_TARGET_RATE, 'channels': 1}).encode('utf-8')
+    )
+    q = audio_streamer.register(client_id, loop)
+
+    async def sender_task():
+        try:
+            while not ws.closed:
+                packet = await q.get()
+                await ws.send_bytes(packet)
+        except (asyncio.CancelledError, ConnectionResetError):
+            pass
+        except Exception:
+            pass
+
+    stask = asyncio.create_task(sender_task())
+    try:
+        async for _ in ws:
+            pass
+    finally:
+        stask.cancel()
+        audio_streamer.unregister(client_id)
 
     return ws
 
@@ -1057,6 +1381,8 @@ async def on_startup(_app: aiohttp.web.Application) -> None:
 async def on_cleanup(_app: aiohttp.web.Application) -> None:
     if power_manager is not None:
         power_manager.stop()
+    if audio_streamer is not None:
+        audio_streamer.stop()
     _capture_executor.shutdown(wait=False)
     _input_executor.shutdown(wait=False)
 
@@ -1101,6 +1427,9 @@ if __name__ == '__main__':
     if args.password == args.view_password:
         args.view_password = None
 
+    # Initialize optional Windows WASAPI loopback audio streamer
+    audio_streamer = AudioLoopbackStreamer()
+
     # Initialize low-power Wi-Fi Standby manager
     power_manager = PowerManager(
         standby_timeout=args.standby_timeout,
@@ -1117,6 +1446,7 @@ if __name__ == '__main__':
     # Routes
     app.router.add_get('/connect_input_ws', get__connect_input_ws)
     app.router.add_get('/connect_view_ws', get__connect_view_ws)
+    app.router.add_get('/connect_audio_ws', get__connect_audio_ws)
     app.router.add_post('/login', post__login)
     app.router.add_post('/logout', post__logout)
     app.router.add_get('/', get__root)

@@ -380,8 +380,11 @@
 					'quality': 60,
 					'fps': 18,
 					'ips': 30,
-					'maxWidth': 1280,
-					'maxHeight': 720
+					'maxWidth': 960,
+					'maxHeight': 540,
+					'fastResize': true,
+					'skipDiff': true,
+					'windowMode': 'auto'
 				};
 
 				app.props = null;
@@ -492,25 +495,38 @@
                         // Create connection to the view mode thread
                         var makeViewConnection = function() {
 
-                            // Send frame request to server (strict 1-in-flight ACK pacing + stall recovery)
-                            var lastFrameRequestTS = null;
-                            var frameInFlight = false;
+                            // v6.0 Pipelined credit-based sliding window + drop-stale-frames renderer
+                            var creditsInFlight = 0;
+                            var seqCounter = 0;
+                            var seqSentTimes = new Map();
                             var stallTimer = null;
                             var statsFrames = 0;
                             var statsBytes = 0;
                             var statsWindowStart = Date.now();
                             var lastRTT = 0;
+                            var lastCapMs = 0;
+                            var lastEncMs = 0;
+                            var isDecoding = false;
+                            var latestPendingFrame = null;
 
-                            function scheduleNextFrame(delayMs) {
-                                if (delayMs <= 0) {
-                                    requestFrame();
-                                } else {
-                                    setTimeout(requestFrame, delayMs);
+                            function computeTargetWindow() {
+                                var mode = getProp('windowMode');
+                                if (mode && mode !== 'auto') {
+                                    var fixed = parseInt(mode, 10);
+                                    if (!isNaN(fixed) && fixed >= 1 && fixed <= 6) return fixed;
                                 }
+                                // Adaptive sliding window based on RTT & target FPS
+                                // W = ceil(RTT_s * target_fps), clamped to [2, 6]
+                                var fps = Math.max(10, Math.min(60, Number(getProp('fps')) || 30));
+                                var rtt = lastRTT > 0 ? lastRTT : 120;
+                                var ideal = Math.ceil((rtt / 1000.0) * fps);
+                                if (ideal < 2) ideal = 2;
+                                if (ideal > 6) ideal = 6;
+                                return ideal;
                             }
 
-                            function recordStats(byteLen, rttMs, drewFrame) {
-                                lastRTT = rttMs;
+                            function recordStats(byteLen, rttMs, drewFrame, winSize) {
+                                if (rttMs > 0) lastRTT = rttMs;
                                 statsBytes += byteLen;
                                 if (drewFrame) statsFrames += 1;
                                 var now = Date.now();
@@ -518,80 +534,84 @@
                                 if (elapsed >= 1000) {
                                     var fps = Math.round((statsFrames * 1000) / elapsed);
                                     var kbps = Math.round((statsBytes / 1024) * (1000 / elapsed));
-                                    var txt = `${ fps } FPS · ${ rttMs }ms · ${ kbps } KB/s`;
+                                    var txt = `${ fps } FPS · c${ lastCapMs } e${ lastEncMs } · ${ lastRTT }ms · ${ kbps }KB/s · w${ winSize }`;
                                     if (typeof window.__updateHudStats === 'function') {
                                         window.__updateHudStats(txt);
                                     }
-                                    netstatElement.textContent = `${ rttMs }ms`;
+                                    netstatElement.textContent = `${ lastRTT }ms`;
                                     statsFrames = 0;
                                     statsBytes = 0;
                                     statsWindowStart = now;
                                 }
                             }
 
-                            var requestFrame = function () {
+                            function sendOneCredit() {
+                                if (!app.keepAlive || mySocketRef.readyState !== WebSocket.OPEN) return false;
+                                var buf = new Uint8Array(1 + 2 + 2 + 1 + 1 + 1 + 1);
+                                try {
+                                    var seq = (seqCounter++) & 0xFF;
+                                    var maxW = Number(getProp('maxWidth')) || 1280;
+                                    var maxH = Number(getProp('maxHeight')) || 720;
+                                    var viewport_width = Math.max(Math.min(window.innerWidth, maxW, 65535), 1);
+                                    var viewport_height = Math.max(Math.min(window.innerHeight, maxH, 65535), 1);
+                                    var quality = Math.max(Math.min(Number(getProp('quality')) || 60, 95), 10);
+                                    var fps = Math.max(1, Math.min(60, Number(getProp('fps')) || 30));
+                                    var flags = 0x04; // 4:2:0 subsampling
+                                    if (getProp('fastResize')) flags |= 0x01;
+                                    if (getProp('skipDiff')) flags |= 0x02;
 
-                                // Exit all handlers/coroutines if they were called after socket close
+                                    encode_int8(0x01, buf, 0);
+                                    encode_int16(viewport_width, buf, 1);
+                                    encode_int16(viewport_height, buf, 3);
+                                    encode_int8(quality, buf, 5);
+                                    encode_int8(flags, buf, 6);
+                                    encode_int8(fps, buf, 7);
+                                    encode_int8(seq, buf, 8);
+
+                                    seqSentTimes.set(seq, Date.now());
+                                    if (seqSentTimes.size > 32) {
+                                        var oldestKey = seqSentTimes.keys().next().value;
+                                        seqSentTimes.delete(oldestKey);
+                                    }
+                                    creditsInFlight++;
+                                    mySocketRef.send(buf.buffer);
+                                    return true;
+                                } catch (e) {
+                                    console.error(e);
+                                    return false;
+                                }
+                            }
+
+                            var requestFrame = function () {
                                 if (!app.keepAlive || mySocketRef.readyState !== WebSocket.OPEN) {
                                     if (mySocketRef.readyState === WebSocket.CLOSED) {
                                         try { mySocketRef.close(); } catch {}
                                     }
                                     return;
                                 }
-
-                                if (frameInFlight) return;
-                                frameInFlight = true;
+                                var win = computeTargetWindow();
+                                while (creditsInFlight < win) {
+                                    if (!sendOneCredit()) break;
+                                }
                                 if (stallTimer) clearTimeout(stallTimer);
                                 stallTimer = setTimeout(function () {
-                                    if (frameInFlight && app.keepAlive && mySocketRef.readyState === WebSocket.OPEN) {
-                                        frameInFlight = false;
+                                    if (app.keepAlive && mySocketRef.readyState === WebSocket.OPEN) {
+                                        creditsInFlight = 0;
                                         requestFrame();
                                     }
-                                }, 6000);
-
-                                var requestFrame__buffer = new Uint8Array(1 + 2 + 2 + 1);
-
-                                try {
-                                    encode_int8(0x01, requestFrame__buffer, 0);
-
-                                    // Smart resolution cap from active preset (Fast / Balanced / Crisp)
-                                    let maxW = Number(getProp('maxWidth')) || 1280;
-                                    let maxH = Number(getProp('maxHeight')) || 720;
-                                    let viewport_width = Math.max(Math.min(window.innerWidth, maxW, 65535), 1);
-                                    let viewport_height = Math.max(Math.min(window.innerHeight, maxH, 65535), 1);
-                                    let quality = Math.max(Math.min(Number(getProp('quality')) || 60, 95), 10);
-                                    encode_int16(viewport_width, requestFrame__buffer, 1);
-                                    encode_int16(viewport_height, requestFrame__buffer, 3);
-                                    encode_int8(quality, requestFrame__buffer, 5);
-
-                                    lastFrameRequestTS = Date.now();
-                                    mySocketRef.send(requestFrame__buffer.buffer);
-                                } catch (e) {
-                                    frameInFlight = false;
-                                    console.error(e);
-                                }
+                                }, 4000);
                             };
 
-                            var updateSize = function () {
-                                // Resize canvas
-                                if (app.canvas.width != window.innerWidth || app.canvas.height != window.innerHeight) {
-                                    app.canvas.width = window.innerWidth;
-                                    app.canvas.height = window.innerHeight;
+                            function processNextDecode() {
+                                if (isDecoding || !latestPendingFrame) return;
+                                var item = latestPendingFrame;
+                                latestPendingFrame = null;
+                                isDecoding = true;
 
-                                    // Update app.props for view
-                                    app.lineHeight = window.getComputedStyle(document.body).lineHeight;
-                                    app.pageHeight = window.clientHeight;
-                                }
-                            };
-
-                            // Interframe delay based on props, props can not be changed during active session
-                            var interframeDelay = 1000.0 / getProp('fps');
-
-                            function decodeAndDraw(jpegBytes, isPartial, cropX, cropY, frameRTT, totalLen) {
-                                var blob = new Blob([ jpegBytes ], { type: 'image/jpeg' });
+                                var blob = new Blob([ item.jpegBytes ], { type: 'image/jpeg' });
                                 var drawBitmap = function (imgOrBitmap) {
                                     updateSize();
-                                    if (!isPartial) {
+                                    if (!item.isPartial) {
                                         app.canvasContext.drawImage(
                                             imgOrBitmap,
                                             app.canvas.width / 2 - imgOrBitmap.width / 2,
@@ -602,36 +622,21 @@
                                     } else {
                                         app.canvasContext.drawImage(
                                             imgOrBitmap,
-                                            app.canvas.width / 2 - app.viewport.width / 2 + cropX,
-                                            app.canvas.height / 2 - app.viewport.height / 2 + cropY
+                                            app.canvas.width / 2 - app.viewport.width / 2 + item.cropX,
+                                            app.canvas.height / 2 - app.viewport.height / 2 + item.cropY
                                         );
                                     }
                                     if (typeof imgOrBitmap.close === 'function') {
                                         imgOrBitmap.close();
                                     }
-                                    frameInFlight = false;
-                                    if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
-                                    recordStats(totalLen, frameRTT, true);
-                                    var targetDelay = 1000.0 / Math.max(1, Number(getProp('fps')) || 18);
-                                    scheduleNextFrame(targetDelay - frameRTT);
+                                    isDecoding = false;
+                                    // Immediately process newest frame if one arrived while decoding
+                                    if (latestPendingFrame) {
+                                        processNextDecode();
+                                    }
                                 };
 
-                                if (typeof createImageBitmap === 'function') {
-                                    createImageBitmap(blob).then(drawBitmap).catch(function () {
-                                        var url = URL.createObjectURL(blob);
-                                        var img = new Image();
-                                        img.onload = function () {
-                                            URL.revokeObjectURL(url);
-                                            drawBitmap(img);
-                                        };
-                                        img.onerror = function () {
-                                            URL.revokeObjectURL(url);
-                                            frameInFlight = false;
-                                            scheduleNextFrame(50);
-                                        };
-                                        img.src = url;
-                                    });
-                                } else {
+                                var fallbackDecode = function () {
                                     var url = URL.createObjectURL(blob);
                                     var img = new Image();
                                     img.onload = function () {
@@ -640,51 +645,77 @@
                                     };
                                     img.onerror = function () {
                                         URL.revokeObjectURL(url);
-                                        frameInFlight = false;
-                                        scheduleNextFrame(50);
+                                        isDecoding = false;
+                                        if (latestPendingFrame) processNextDecode();
                                     };
                                     img.src = url;
+                                };
+
+                                if (typeof createImageBitmap === 'function') {
+                                    createImageBitmap(blob).then(drawBitmap).catch(fallbackDecode);
+                                } else {
+                                    fallbackDecode();
                                 }
                             }
 
                             function viewSocketMessageHandler(msg) {
-
                                 if (!app.keepAlive || mySocketRef.readyState === WebSocket.CLOSED) {
                                     try { mySocketRef.close(); } catch {}
                                     return;
                                 }
+                                if (!(msg.data instanceof ArrayBuffer)) return;
 
-                                if (msg.data instanceof ArrayBuffer) {
-                                    var data = new Uint8Array(msg.data);
-                                    var packet_type = decode_int8(data, 0);
+                                var data = new Uint8Array(msg.data);
+                                if (data.length < 6) return;
+                                var packet_type = decode_int8(data, 0);
 
-                                    if (packet_type == 0x02) {
-                                        var frameRTT = lastFrameRequestTS ? (Date.now() - lastFrameRequestTS) : 0;
-                                        try {
-                                            app.remote.width = decode_int16(data, 1);
-                                            app.remote.height = decode_int16(data, 3);
-                                            var frame_type = decode_int8(data, 5);
+                                if (packet_type !== 0x02 && packet_type !== 0x07) return;
 
-                                            if (data.length === 6 || frame_type === 0x00) {
-                                                // Idle/unchanged frame: release lock & poll gently
-                                                frameInFlight = false;
-                                                if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
-                                                recordStats(data.length, frameRTT, false);
-                                                var targetDelay = 1000.0 / Math.max(1, Number(getProp('fps')) || 18);
-                                                scheduleNextFrame(Math.max(40, targetDelay * 1.5 - frameRTT));
-                                            } else if (frame_type === 0x01) {
-                                                decodeAndDraw(data.subarray(6), false, 0, 0, frameRTT, data.length);
-                                            } else if (frame_type === 0x02) {
-                                                var crop_x = decode_int16(data, 6);
-                                                var crop_y = decode_int16(data, 8);
-                                                decodeAndDraw(data.subarray(10), true, crop_x, crop_y, frameRTT, data.length);
-                                            }
-                                        } catch (e) {
-                                            console.error(e);
-                                            frameInFlight = false;
-                                            scheduleNextFrame(100);
+                                var offset = 1;
+                                var rttMs = lastRTT;
+                                if (packet_type === 0x07 && data.length >= 11) {
+                                    var seq = decode_int8(data, 1);
+                                    lastCapMs = decode_int16(data, 2);
+                                    lastEncMs = decode_int16(data, 4);
+                                    var sentTs = seqSentTimes.get(seq);
+                                    if (sentTs) {
+                                        rttMs = Date.now() - sentTs;
+                                        seqSentTimes.delete(seq);
+                                    }
+                                    offset = 6;
+                                }
+
+                                creditsInFlight = Math.max(0, creditsInFlight - 1);
+                                if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+
+                                var win = computeTargetWindow();
+                                // Refill pipeline immediately BEFORE decoding so the dev tunnel stays full!
+                                requestFrame();
+
+                                try {
+                                    app.remote.width = decode_int16(data, offset);
+                                    app.remote.height = decode_int16(data, offset + 2);
+                                    var frame_type = decode_int8(data, offset + 4);
+                                    var bodyOffset = offset + 5;
+
+                                    if (data.length <= bodyOffset || frame_type === 0x00) {
+                                        recordStats(data.length, rttMs, false, win);
+                                    } else if (frame_type === 0x01) {
+                                        recordStats(data.length, rttMs, true, win);
+                                        // Overwrite any stale undecoded frame (drop-stale-frames)
+                                        latestPendingFrame = { jpegBytes: data.subarray(bodyOffset), isPartial: false, cropX: 0, cropY: 0 };
+                                        processNextDecode();
+                                    } else if (frame_type === 0x02 && data.length >= bodyOffset + 4) {
+                                        var crop_x = decode_int16(data, bodyOffset);
+                                        var crop_y = decode_int16(data, bodyOffset + 2);
+                                        recordStats(data.length, rttMs, true, win);
+                                        if (!isDecoding && !latestPendingFrame) {
+                                            latestPendingFrame = { jpegBytes: data.subarray(bodyOffset + 4), isPartial: true, cropX: crop_x, cropY: crop_y };
+                                            processNextDecode();
                                         }
                                     }
+                                } catch (e) {
+                                    console.error(e);
                                 }
                             };
 
@@ -1343,9 +1374,13 @@
 		<div id="hud-wrap" aria-label="Remote Stream Controls">
 			<div id="hud-body">
 				<span id="hud-stats">-- FPS · --ms</span>
-				<button type="button" data-preset="fast" title="960×540 · Q45 · 15 FPS (best for slow Wi-Fi / dev tunnels)">Fast</button>
-				<button type="button" data-preset="balanced" class="active" title="1280×720 · Q60 · 18 FPS (default)">Balanced</button>
-				<button type="button" data-preset="crisp" title="1920×1080 · Q78 · 24 FPS (best for fast Wi-Fi)">Crisp</button>
+				<button type="button" data-preset="gaming" class="active" title="960×540 · Q40 · 30 FPS · NEAREST · Skip diff (gaming/motion)">Gaming 30</button>
+				<button type="button" data-preset="fast" title="960×540 · Q45 · 20 FPS · NEAREST">Fast</button>
+				<button type="button" data-preset="balanced" title="1280×720 · Q60 · 24 FPS · BILINEAR">Balanced</button>
+				<button type="button" data-preset="crisp" title="1920×1080 · Q78 · 30 FPS · BILINEAR">Crisp</button>
+				<button type="button" id="hud-win" title="In-flight pipeline window (Auto adapts to RTT)">Win: Auto</button>
+				<button type="button" id="hud-lock" title="Pointer Lock for FPS/camera-turn games (Esc to release)">🖱 Lock</button>
+				<button type="button" id="hud-audio" title="Enable/mute host system audio">🔇 Audio</button>
 				<button type="button" id="hud-reconnect" title="Reconnect stream">↻</button>
 				<button type="button" id="hud-settings" title="Open settings">⚙</button>
 			</div>
@@ -1354,10 +1389,33 @@
 		<script>
 			(function () {
 				const PRESETS = {
-					fast:     { maxWidth: 960,  maxHeight: 540,  quality: 45, fps: 15, ips: 30 },
-					balanced: { maxWidth: 1280, maxHeight: 720,  quality: 60, fps: 18, ips: 30 },
-					crisp:    { maxWidth: 1920, maxHeight: 1080, quality: 78, fps: 24, ips: 40 }
+					gaming:   { maxWidth: 960,  maxHeight: 540,  quality: 40, fps: 30, ips: 40, fastResize: true,  skipDiff: true  },
+					fast:     { maxWidth: 960,  maxHeight: 540,  quality: 45, fps: 20, ips: 30, fastResize: true,  skipDiff: false },
+					balanced: { maxWidth: 1280, maxHeight: 720,  quality: 60, fps: 24, ips: 30, fastResize: false, skipDiff: false },
+					crisp:    { maxWidth: 1920, maxHeight: 1080, quality: 78, fps: 30, ips: 40, fastResize: false, skipDiff: false }
 				};
+				const WIN_MODES = ['auto', '1', '2', '4', '6'];
+				const winBtn = document.getElementById('hud-win');
+				winBtn.addEventListener('click', function () {
+					const cur = (typeof getProp === 'function' ? getProp('windowMode') : 'auto') || 'auto';
+					const next = WIN_MODES[(WIN_MODES.indexOf(String(cur)) + 1) % WIN_MODES.length];
+					if (typeof setProp === 'function') setProp('windowMode', next);
+					winBtn.textContent = 'Win: ' + (next === 'auto' ? 'Auto' : next);
+				});
+				const lockBtn = document.getElementById('hud-lock');
+				lockBtn.addEventListener('click', function () {
+					const c = document.getElementById('display');
+					if (document.pointerLockElement === c) {
+						document.exitPointerLock();
+					} else if (c && c.requestPointerLock) {
+						c.requestPointerLock();
+					}
+				});
+				document.addEventListener('pointerlockchange', function () {
+					const locked = document.pointerLockElement === document.getElementById('display');
+					lockBtn.classList.toggle('active', locked);
+					lockBtn.textContent = locked ? '🖱 Locked' : '🖱 Lock';
+				});
 				const wrap = document.getElementById('hud-wrap');
 				const statsEl = document.getElementById('hud-stats');
 				window.__updateHudStats = function (txt) {
@@ -1389,6 +1447,103 @@
 						}
 					});
 				});
+
+				// Low-latency system audio loopback toggle (click gesture unlocks Web Audio API)
+				const audioBtn = document.getElementById('hud-audio');
+				let audioWs = null;
+				let audioCtx = null;
+				let audioSampleRate = 24000;
+				let nextPlayTime = 0;
+
+				function stopAudio(label) {
+					if (audioWs) {
+						try { audioWs.close(); } catch {}
+						audioWs = null;
+					}
+					if (audioCtx) {
+						try { audioCtx.close(); } catch {}
+						audioCtx = null;
+					}
+					nextPlayTime = 0;
+					audioBtn.classList.remove('active');
+					audioBtn.textContent = label || '🔇 Audio';
+				}
+
+				function startAudio() {
+					const AudioCtx = window.AudioContext || window.webkitAudioContext;
+					if (!AudioCtx) {
+						audioBtn.textContent = '⚠ No Audio';
+						return;
+					}
+					audioCtx = new AudioCtx({ latencyHint: 'interactive' });
+					if (audioCtx.state === 'suspended') {
+						audioCtx.resume().catch(function () {});
+					}
+					const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+					const pw = (typeof getProp === 'function' && getProp('password')) ? encodeURIComponent(getProp('password')) : '';
+					const qs = pw ? '?password=' + pw : '';
+					audioWs = new WebSocket(proto + '://' + window.location.host + '/connect_audio_ws' + qs);
+					audioWs.binaryType = 'arraybuffer';
+					audioBtn.classList.add('active');
+					audioBtn.textContent = '🔊 Live';
+
+					audioWs.onmessage = function (ev) {
+						if (!audioCtx || !(ev.data instanceof ArrayBuffer)) return;
+						const bytes = new Uint8Array(ev.data);
+						if (bytes.length < 2) return;
+						const ptype = bytes[0];
+						if (ptype === 0x05) {
+							try {
+								const cfg = JSON.parse(new TextDecoder().decode(bytes.subarray(1)));
+								if (cfg.sampleRate) audioSampleRate = cfg.sampleRate;
+							} catch {}
+							return;
+						}
+						if (ptype === 0x06) {
+							try {
+								const err = JSON.parse(new TextDecoder().decode(bytes.subarray(1)));
+								console.warn('Audio loopback:', err.error);
+							} catch {}
+							stopAudio('⚠ No Loopback');
+							return;
+						}
+						if (ptype !== 0x04) return;
+						const pcmView = new DataView(bytes.buffer, bytes.byteOffset + 1, bytes.byteLength - 1);
+						const numSamples = Math.floor(pcmView.byteLength / 2);
+						if (numSamples <= 0) return;
+						const buffer = audioCtx.createBuffer(1, numSamples, audioSampleRate);
+						const ch = buffer.getChannelData(0);
+						for (let i = 0; i < numSamples; i++) {
+							ch[i] = pcmView.getInt16(i * 2, true) / 32768.0;
+						}
+						const src = audioCtx.createBufferSource();
+						src.buffer = buffer;
+						src.connect(audioCtx.destination);
+						const now = audioCtx.currentTime;
+						// Small jitter buffer (40ms) with drift clamping so latency stays tight (<250ms)
+						if (nextPlayTime < now || nextPlayTime - now > 0.25) {
+							nextPlayTime = now + 0.04;
+						}
+						src.start(nextPlayTime);
+						nextPlayTime += buffer.duration;
+					};
+
+					audioWs.onclose = function () {
+						if (audioWs) stopAudio('🔇 Audio');
+					};
+					audioWs.onerror = function () {
+						stopAudio('🔇 Audio');
+					};
+				}
+
+				audioBtn.addEventListener('click', function () {
+					if (audioWs) {
+						stopAudio('🔇 Audio');
+					} else {
+						startAudio();
+					}
+				});
+				window.addEventListener('beforeunload', function () { stopAudio(); });
 			})();
 		</script>
 	</body>
