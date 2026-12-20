@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-VERSION = '5.0-vscode-standby'
+VERSION = '5.1-low-latency'
 
 import os
 import sys
@@ -25,13 +25,17 @@ import hmac
 import gzip
 import base64
 import ctypes
+import socket
+import hashlib
 import asyncio
 import getpass
 import secrets
 import platform
 import argparse
+import threading
 import traceback
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Set
@@ -43,6 +47,11 @@ import PIL.Image
 import PIL.ImageGrab
 import PIL.ImageChops
 import pyautogui
+
+try:
+    import mss
+except ImportError:
+    mss = None
 
 try:
     from dotenv import load_dotenv, set_key
@@ -60,12 +69,15 @@ try:
 except ImportError:
     from io import BytesIO
 
-# Const config
+# Const config (tuned for smooth remote viewing over VS Code dev tunnels)
 DOWNSAMPLE = PIL.Image.BILINEAR
-# Minimal amount of partial frames to be sent before sending full repaint frame to avoid fallback to full repaint on long delay channels
-MIN_PARTIAL_FRAMES_BEFORE_FULL_REPAINT = 60
-# Minimal amount of empty frames to be sent before sending full repaint frame to avoid fallback to full repaint on long delay channels
-MIN_EMPTY_FRAMES_BEFORE_FULL_REPAINT = 120
+DEFAULT_MAX_WIDTH = 1280
+DEFAULT_MAX_HEIGHT = 720
+DEFAULT_QUALITY = 60
+# Send a full repaint after this many partial updates to clear JPEG artifact stacking.
+# Idle screens never force redundant full repaints.
+MIN_PARTIAL_FRAMES_BEFORE_FULL_REPAINT = 90
+MIN_EMPTY_FRAMES_BEFORE_FULL_REPAINT = 1000000
 
 # Power plan GUIDs (Windows)
 WIN_POWER_SAVER_GUID = 'a1841308-3541-4fab-bc81-f71556f20b4a'
@@ -82,8 +94,107 @@ INPUT_EVENT_MOUSE_SCROLL = 3
 INPUT_EVENT_KEY_DOWN     = 4
 INPUT_EVENT_KEY_UP       = 5
 
-# Failsafe disable
+# Failsafe disable & remove 100ms default pyautogui blocking pause per event
 pyautogui.FAILSAFE = False
+pyautogui.PAUSE = 0
+pyautogui.MINIMUM_DURATION = 0
+pyautogui.MINIMUM_SLEEP = 0
+
+# Dedicated single-worker executors so capture/encode and input never block the asyncio loop
+_capture_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='httprd-cap')
+_input_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='httprd-inp')
+_tls = threading.local()
+
+
+def _enable_tcp_nodelay(request: aiohttp.web.Request) -> None:
+    """Disable Nagle's algorithm so tiny input packets and frame ACKs ship immediately."""
+    try:
+        transport = request.transport
+        if transport is None:
+            return
+        sock = transport.get_extra_info('socket')
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+
+
+def _grab_screen(fullscreen: bool) -> PIL.Image.Image:
+    """Fast screen grab via thread-local mss (3-6x faster than ImageGrab), with PIL fallback."""
+    if mss is not None:
+        try:
+            sct = getattr(_tls, 'sct', None)
+            if sct is None:
+                sct = mss.mss()
+                _tls.sct = sct
+            # monitor 0 = all monitors combined; monitor 1 = primary monitor
+            mon_idx = 0 if fullscreen else 1
+            if mon_idx >= len(sct.monitors):
+                mon_idx = 0
+            raw = sct.grab(sct.monitors[mon_idx])
+            return PIL.Image.frombytes('RGB', raw.size, raw.bgra, 'raw', 'BGRX')
+        except Exception:
+            # Reset thread-local mss handle and fall back to PIL
+            try:
+                old = getattr(_tls, 'sct', None)
+                if old is not None:
+                    old.close()
+            except Exception:
+                pass
+            _tls.sct = None
+    if fullscreen:
+        return PIL.ImageGrab.grab(bbox=None, include_layered_windows=False, all_screens=True).convert('RGB')
+    return PIL.ImageGrab.grab().convert('RGB')
+
+
+def _coalesce_input_events(events: list) -> list:
+    """Keep only the latest mousemove in consecutive moves; preserve clicks/scrolls/keys in order."""
+    out = []
+    for ev in events:
+        if not ev:
+            continue
+        if ev[0] == INPUT_EVENT_MOUSE_MOVE and out and out[-1][0] == INPUT_EVENT_MOUSE_MOVE:
+            out[-1] = ev
+        else:
+            out.append(ev)
+    return out
+
+
+def _apply_input_events_sync(events: list, rw: int, rh: int) -> list:
+    """Execute a batch of coalesced input events synchronously in the input worker thread."""
+    key_updates = []
+    for event in _coalesce_input_events(events):
+        etype = event[0]
+        if etype == INPUT_EVENT_MOUSE_MOVE:
+            mouse_x = max(0, min(rw, event[1]))
+            mouse_y = max(0, min(rh, event[2]))
+            pyautogui.moveTo(mouse_x, mouse_y)
+        elif etype == INPUT_EVENT_MOUSE_DOWN:
+            mouse_x = max(0, min(rw, event[1]))
+            mouse_y = max(0, min(rh, event[2]))
+            button = event[3]
+            if 0 <= button <= 2:
+                pyautogui.mouseDown(mouse_x, mouse_y, button=['left', 'middle', 'right'][button])
+        elif etype == INPUT_EVENT_MOUSE_UP:
+            mouse_x = max(0, min(rw, event[1]))
+            mouse_y = max(0, min(rh, event[2]))
+            button = event[3]
+            if 0 <= button <= 2:
+                pyautogui.mouseUp(mouse_x, mouse_y, button=['left', 'middle', 'right'][button])
+        elif etype == INPUT_EVENT_MOUSE_SCROLL:
+            mouse_x = max(0, min(rw, event[1]))
+            mouse_y = max(0, min(rh, event[2]))
+            dy = int(event[3])
+            pyautogui.scroll(dy, mouse_x, mouse_y)
+        elif etype == INPUT_EVENT_KEY_DOWN:
+            keycode = event[1]
+            pyautogui.keyDown(keycode)
+            key_updates.append((keycode, True))
+        elif etype == INPUT_EVENT_KEY_UP:
+            keycode = event[1]
+            pyautogui.keyUp(keycode)
+            key_updates.append((keycode, False))
+    return key_updates
 
 # Project paths (resolve relative to script location, never caller CWD)
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -538,20 +649,18 @@ class PowerManager:
 
 async def get__connect_input_ws(request: aiohttp.web.Request) -> aiohttp.web.StreamResponse:
     """
-    WebSocket endpoint for input & control data stream
+    WebSocket endpoint for low-latency input & control data stream.
     """
 
     role = _check_access_role(request)
     access = (role == 'control')
 
-    # Log request safely without exposing query string password
     print(f'[{ now_str() }] { request.remote } { request.method } [{ "INPUT" if access else "NO ACCESS" }] { request.path }')
 
-    # Open socket
-    ws = aiohttp.web.WebSocketResponse()
+    _enable_tcp_nodelay(request)
+    ws = aiohttp.web.WebSocketResponse(compress=False, max_msg_size=1024 * 1024)
     await ws.prepare(request)
 
-    # Close with error code on no access
     if not access:
         await ws.close(code=4001, message=b'Unauthorized')
         return ws
@@ -560,120 +669,194 @@ async def get__connect_input_ws(request: aiohttp.web.Request) -> aiohttp.web.Str
     if power_manager is not None:
         power_manager.client_connected(client_id)
 
-    # Track pressed key state for future reset on disconnect
+    loop = asyncio.get_running_loop()
     state_keys = {}
 
     def release_keys():
-        for k in state_keys.keys():
-            if state_keys[k]:
-                pyautogui.keyUp(k)
+        for k, pressed in list(state_keys.items()):
+            if pressed:
+                try:
+                    pyautogui.keyUp(k)
+                except Exception:
+                    pass
 
-    def update_key_state(key, state):
-        state_keys[key] = state
-
-    # Read stream
     async def async_worker():
-
         try:
-
-            # Reply to requests
             async for msg in ws:
-
-                # Receive input data
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     try:
-
-                        # Drop on invalid packet
-                        if len(msg.data) == 0:
+                        if not msg.data:
                             continue
-
-                        # Parse params
                         packet_type = decode_int8(msg.data[0:1])
                         payload = msg.data[1:]
-
-                        # Input request
                         if packet_type == 0x03:
-
-                            # Unpack events data
                             data = json.loads(bytes.decode(payload, encoding='ascii'))
-
-                            # Iterate events
-                            for event in data:
-                                if event[0] == INPUT_EVENT_MOUSE_MOVE: # mouse position
-                                    mouse_x = max(0, min(real_width, event[1]))
-                                    mouse_y = max(0, min(real_height, event[2]))
-
-                                    pyautogui.moveTo(mouse_x, mouse_y)
-                                elif event[0] == INPUT_EVENT_MOUSE_DOWN: # mouse down
-                                    mouse_x = max(0, min(real_width, event[1]))
-                                    mouse_y = max(0, min(real_height, event[2]))
-                                    button = event[3]
-
-                                    # Allow only left, middle, right
-                                    if button < 0 or button > 2:
-                                        continue
-
-                                    pyautogui.mouseDown(mouse_x, mouse_y, button=[ 'left', 'middle', 'right' ][button])
-                                elif event[0] == INPUT_EVENT_MOUSE_UP: # mouse up
-                                    mouse_x = max(0, min(real_width, event[1]))
-                                    mouse_y = max(0, min(real_height, event[2]))
-                                    button = event[3]
-
-                                    # Allow only left, middle, right
-                                    if button < 0 or button > 2:
-                                        continue
-
-                                    pyautogui.mouseUp(mouse_x, mouse_y, button=[ 'left', 'middle', 'right' ][button])
-                                elif event[0] == INPUT_EVENT_MOUSE_SCROLL: # mouse scroll
-                                    mouse_x = max(0, min(real_width, event[1]))
-                                    mouse_y = max(0, min(real_height, event[2]))
-                                    dy = int(event[3])
-
-                                    pyautogui.scroll(dy, mouse_x, mouse_y)
-                                elif event[0] == INPUT_EVENT_KEY_DOWN: # keypress
-                                    keycode = event[1]
-
-                                    pyautogui.keyDown(keycode)
-                                    update_key_state(keycode, True)
-                                elif event[0] == INPUT_EVENT_KEY_UP: # keypress
-                                    keycode = event[1]
-
-                                    pyautogui.keyUp(keycode)
-                                    update_key_state(keycode, False)
-                    except:
+                            updates = await loop.run_in_executor(
+                                _input_executor,
+                                _apply_input_events_sync,
+                                data,
+                                real_width,
+                                real_height,
+                            )
+                            for keycode, state in updates:
+                                state_keys[keycode] = state
+                    except Exception:
                         traceback.print_exc()
                 elif msg.type == aiohttp.WSMsgType.ERROR:
                     print(f'ws connection closed with exception { ws.exception() }')
-        except:
+        except Exception:
             traceback.print_exc()
 
     try:
         await async_worker()
     finally:
-        # Release stuck keys
-        release_keys()
+        await loop.run_in_executor(_input_executor, release_keys)
         if power_manager is not None:
             power_manager.client_disconnected(client_id)
 
     return ws
 
 
+def _capture_and_encode_frame(
+    fullscreen: bool,
+    req_w: int,
+    req_h: int,
+    quality: int,
+    last_frame: Optional[PIL.Image.Image],
+    last_hash: Optional[bytes],
+    last_vw: int,
+    last_vh: int,
+    partial_count: int,
+    empty_count: int,
+    buf: BytesIO,
+):
+    """
+    Capture, smart-downscale, hash-skip identical frames, and JPEG-encode
+    in the capture worker thread (zero asyncio loop blocking).
+    """
+    # Clamp requested viewport against configured server cap (still respects smaller client presets)
+    target_w = max(1, min(req_w, args.max_width))
+    target_h = max(1, min(req_h, args.max_height))
+    q = max(10, min(95, quality))
+
+    image = _grab_screen(fullscreen)
+    rw, rh = image.width, image.height
+
+    if image.width > target_w or image.height > target_h:
+        image.thumbnail((target_w, target_h), DOWNSAMPLE)
+
+    # Fast hash check to skip JPEG encoding & ImageChops when the screen is idle
+    frame_hash = hashlib.blake2b(image.tobytes(), digest_size=12).digest()
+
+    buf.seek(0)
+    buf.truncate(0)
+    buf.write(encode_int8(0x02))
+    buf.write(encode_int16(rw))
+    buf.write(encode_int16(rh))
+
+    force_full = (
+        last_frame is None
+        or last_vw != target_w
+        or last_vh != target_h
+        or last_frame.size != image.size
+        or partial_count >= MIN_PARTIAL_FRAMES_BEFORE_FULL_REPAINT
+    )
+
+    if not force_full and frame_hash == last_hash:
+        buf.write(encode_int8(0x00))
+        return (
+            buf.getvalue(),
+            rw,
+            rh,
+            last_frame,
+            last_hash,
+            target_w,
+            target_h,
+            partial_count,
+            empty_count + 1,
+        )
+
+    if force_full:
+        buf.write(encode_int8(0x01))
+        image.save(fp=buf, format='JPEG', quality=q, optimize=False)
+        return (
+            buf.getvalue(),
+            rw,
+            rh,
+            image,
+            frame_hash,
+            target_w,
+            target_h,
+            0,
+            0,
+        )
+
+    diff_bbox = PIL.ImageChops.difference(last_frame, image).getbbox()
+    if diff_bbox is None:
+        buf.write(encode_int8(0x00))
+        return (
+            buf.getvalue(),
+            rw,
+            rh,
+            last_frame,
+            frame_hash,
+            target_w,
+            target_h,
+            partial_count,
+            empty_count + 1,
+        )
+
+    # If the dirty region covers >65% of the frame, send a full frame directly (cheaper & cleaner)
+    dx = diff_bbox[2] - diff_bbox[0]
+    dy = diff_bbox[3] - diff_bbox[1]
+    if dx * dy >= 0.65 * image.width * image.height:
+        buf.write(encode_int8(0x01))
+        image.save(fp=buf, format='JPEG', quality=q, optimize=False)
+        return (
+            buf.getvalue(),
+            rw,
+            rh,
+            image,
+            frame_hash,
+            target_w,
+            target_h,
+            0,
+            0,
+        )
+
+    buf.write(encode_int8(0x02))
+    buf.write(encode_int16(diff_bbox[0]))
+    buf.write(encode_int16(diff_bbox[1]))
+    cropped = image.crop(diff_bbox)
+    cropped.save(fp=buf, format='JPEG', quality=q, optimize=False)
+    return (
+        buf.getvalue(),
+        rw,
+        rh,
+        image,
+        frame_hash,
+        target_w,
+        target_h,
+        partial_count + 1,
+        0,
+    )
+
+
 async def get__connect_view_ws(request: aiohttp.web.Request) -> aiohttp.web.StreamResponse:
     """
-    WebSocket endpoint for frame stream
+    WebSocket endpoint for low-latency, ACK-paced binary JPEG frame stream.
     """
 
     role = _check_access_role(request)
     access = role in ('control', 'view')
 
-    # Log request safely without exposing query string password
     print(f'[{ now_str() }] { request.remote } { request.method } [{ "VIEW" if access else "NO ACCESS" }] { request.path }')
 
-    # Open socket
-    ws = aiohttp.web.WebSocketResponse()
+    _enable_tcp_nodelay(request)
+    # Disable per-message deflate: JPEGs are already compressed, deflate wastes CPU & adds latency
+    ws = aiohttp.web.WebSocketResponse(compress=False, max_msg_size=4 * 1024 * 1024)
     await ws.prepare(request)
 
-    # Close with error code on no access
     if not access:
         await ws.close(code=4001, message=b'Unauthorized')
         return ws
@@ -682,122 +865,70 @@ async def get__connect_view_ws(request: aiohttp.web.Request) -> aiohttp.web.Stre
     if power_manager is not None:
         power_manager.client_connected(client_id)
 
-    # Frame buffer
+    loop = asyncio.get_running_loop()
     buffer = BytesIO()
 
-    # Read stream
     async def async_worker():
-
-        # Last screen frame
         last_frame = None
-        # Track count of partial frames send since last full repaint frame send and prevent firing full frames on low internet
-        partial_frames_since_last_full_repaint_frame = 0
-        # Track count of empty frames send since last full repaint frame send and prevent firing full frames on low internet
-        empty_frames_since_last_full_repaint_frame = 0
-
-        # Store remote viewport size to force-push full repaint
+        last_hash = None
+        partial_frames_since_last_full_repaint = 0
+        empty_frames_since_last_full_repaint = 0
         viewport_width = 0
         viewport_height = 0
 
         try:
-
-            # Reply to requests
             async for msg in ws:
-
-                # Receive input data
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     try:
-
-                        # Drop on invalid packet
-                        if len(msg.data) == 0:
+                        if len(msg.data) < 6:
                             continue
-
-                        # Parse params
                         packet_type = decode_int8(msg.data[0:1])
                         payload = msg.data[1:]
 
-                        # Frame request
+                        # Strictly 1 frame per client request (ACK-paced backpressure, zero queue buildup)
                         if packet_type == 0x01:
-                            # Wait cleanly on async event if host is in low-power standby (0% CPU)
                             if power_manager is not None and not power_manager.active_event.is_set():
                                 await power_manager.active_event.wait()
 
-                            req_viewport_width = decode_int16(payload[0:2])
-                            req_viewport_height = decode_int16(payload[2:4])
+                            req_w = decode_int16(payload[0:2])
+                            req_h = decode_int16(payload[2:4])
                             quality = decode_int8(payload[4:5])
 
-                            # Grab frame
-                            if args.fullscreen:
-                                image = PIL.ImageGrab.grab(bbox=None, include_layered_windows=False, all_screens=True)
-                            else:
-                                image = PIL.ImageGrab.grab()
+                            (
+                                mbytes,
+                                rw,
+                                rh,
+                                last_frame,
+                                last_hash,
+                                viewport_width,
+                                viewport_height,
+                                partial_frames_since_last_full_repaint,
+                                empty_frames_since_last_full_repaint,
+                            ) = await loop.run_in_executor(
+                                _capture_executor,
+                                _capture_and_encode_frame,
+                                args.fullscreen,
+                                req_w,
+                                req_h,
+                                quality,
+                                last_frame,
+                                last_hash,
+                                viewport_width,
+                                viewport_height,
+                                partial_frames_since_last_full_repaint,
+                                empty_frames_since_last_full_repaint,
+                                buffer,
+                            )
 
-                            # Real dimensions
                             global real_width, real_height
-                            real_width, real_height = image.width, image.height
-
-                            # Resize
-                            if image.width > req_viewport_width or image.height > req_viewport_height:
-                                image.thumbnail((req_viewport_width, req_viewport_height), DOWNSAMPLE)
-
-                            # Write header: frame response
-                            buffer.seek(0)
-                            buffer.write(encode_int8(0x02))
-                            buffer.write(encode_int16(real_width))
-                            buffer.write(encode_int16(real_height))
-
-                            # Compare frames
-                            if last_frame is not None:
-                                diff_bbox = PIL.ImageChops.difference(last_frame, image).getbbox()
-
-                            # Check if this is first frame of should force repaint full surface
-                            if last_frame is None or \
-                                    viewport_width != req_viewport_width or \
-                                    viewport_height != req_viewport_height or \
-                                    partial_frames_since_last_full_repaint_frame > MIN_PARTIAL_FRAMES_BEFORE_FULL_REPAINT or \
-                                    empty_frames_since_last_full_repaint_frame > MIN_EMPTY_FRAMES_BEFORE_FULL_REPAINT:
-                                buffer.write(encode_int8(0x01))
-
-                                # Write body
-                                image = image.convert('RGB')
-                                image.save(fp=buffer, format='JPEG', quality=quality)
-                                last_frame = image
-
-                                viewport_width = req_viewport_width
-                                viewport_height = req_viewport_height
-                                partial_frames_since_last_full_repaint_frame = 0
-                                empty_frames_since_last_full_repaint_frame = 0
-
-                            # Send nop
-                            elif diff_bbox is None:
-                                buffer.write(encode_int8(0x00))
-                                empty_frames_since_last_full_repaint_frame += 1
-
-                            # Send partial repaint region
-                            else:
-                                buffer.write(encode_int8(0x02))
-                                buffer.write(encode_int16(diff_bbox[0])) # crop_x
-                                buffer.write(encode_int16(diff_bbox[1])) # crop_y
-
-                                # Write body
-                                cropped = image.crop(diff_bbox)
-                                cropped = cropped.convert('RGB')
-                                cropped.save(fp=buffer, format='JPEG', quality=quality)
-                                last_frame = image
-                                partial_frames_since_last_full_repaint_frame += 1
-
-                            buflen = buffer.tell()
-                            buffer.seek(0)
-                            mbytes = buffer.read(buflen)
-                            buffer.seek(0)
+                            real_width, real_height = rw, rh
 
                             await ws.send_bytes(mbytes)
-
-                    except:
+                    except Exception:
                         traceback.print_exc()
                 elif msg.type == aiohttp.WSMsgType.ERROR:
                     print(f'ws connection closed with exception { ws.exception() }')
-        except:
+        except Exception:
             traceback.print_exc()
 
     try:
@@ -901,6 +1032,8 @@ async def on_startup(_app: aiohttp.web.Application) -> None:
 async def on_cleanup(_app: aiohttp.web.Application) -> None:
     if power_manager is not None:
         power_manager.stop()
+    _capture_executor.shutdown(wait=False)
+    _input_executor.shutdown(wait=False)
 
 
 if __name__ == '__main__':
@@ -917,6 +1050,8 @@ if __name__ == '__main__':
     parser.add_argument('--setup-password-only', action='store_true', default=False, help='run password wizard if needed and exit')
     parser.add_argument('--standby-timeout', type=float, default=60.0, help='idle seconds with 0 viewers before Wi-Fi Standby (default: 60)')
     parser.add_argument('--disable-standby', action='store_true', default=False, help='disable low-power Wi-Fi Standby mode')
+    parser.add_argument('--max-width', type=int, default=DEFAULT_MAX_WIDTH, help='max streamed frame width in px (default: 1280)')
+    parser.add_argument('--max-height', type=int, default=DEFAULT_MAX_HEIGHT, help='max streamed frame height in px (default: 720)')
     args = parser.parse_args()
 
     # Handle password reset or first-time setup via hidden terminal input
