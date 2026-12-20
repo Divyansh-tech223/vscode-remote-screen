@@ -27,7 +27,7 @@ vscode-remote-screen/
 
 - **Hidden Terminal Password Setup**: On first run (or with `--reset-password`), prompts in your terminal using `getpass` (typed characters stay hidden), stores your password locally in `.env` in the repo root (git-ignored), and enforces it on both the web UI and WebSocket streams.
 - **One-Command Setup & Launcher (`start.bat` / `start.sh`)**: Always switches to the repository folder first (`pushd "%~dp0"` on Windows, `SCRIPT_DIR` on macOS/Linux), verifies `src/httprd.py` and `src/index.html` exist, checks for Python 3.8+ (auto-installing Python 3.12 via `winget` on Windows or `brew` on macOS if missing), creates `.venv`, installs `requirements.txt`, runs the password wizard, prints your OS power checklist, and opens VS Code with `.vscode/tasks.json` auto-starting port `8000`.
-- **Low-Power "Wi-Fi Standby" (3W–8W Idle)**: Tracks active authenticated viewers. After **60 seconds** with 0 viewers, screen capture pauses completely on an `asyncio.Event` (0% capture CPU), releases the `wakepy` keep-awake lock, switches Windows to Power Saver (or runs `pmset displaysleepnow` on macOS), and turns off the display while keeping Wi-Fi and port `8000` alive. Logging in wakes the monitor immediately with a 1-pixel nudge, restores Balanced power mode, re-acquires `wakepy`, and resumes streaming.
+- **Safe Idle Standby (0% Capture CPU, No Lockouts)**: Tracks active authenticated viewers. After **60 seconds** with 0 viewers, screen capture pauses completely on an `asyncio.Event` (0% capture CPU) while **keeping `wakepy` active** and **not** forcing display-off or Power Saver — preventing Windows Modern Standby lockouts and frozen `mss` captures when reconnecting. Users who want aggressive power saving can opt in with `--standby-display-off` and/or `--standby-power-saver`.
 - **Safe Logging & Auth**: Uses timing-safe `hmac.compare_digest` checks, HttpOnly session cookies, and strips query strings from terminal request logs so passwords are never printed.
 
 ---
@@ -157,7 +157,11 @@ python src/httprd.py [options]
   --reset-password        Prompt in terminal to set a new password in .env
   --setup-password-only   Run the password setup wizard and exit
   --standby-timeout SEC   Idle seconds before Wi-Fi Standby (default: 60)
-  --disable-standby       Disable automatic low-power standby
+  --disable-standby       Disable idle capture-pause standby
+  --standby-display-off   Opt-in: turn off display on idle (may trigger lock screen)
+  --standby-power-saver   Opt-in: switch Windows to Power Saver & release wakepy
+  --max-width PX          Max streamed frame width (default: 1280)
+  --max-height PX         Max streamed frame height (default: 720)
 ```
 
 ## Optional: Build Single-File Bundle

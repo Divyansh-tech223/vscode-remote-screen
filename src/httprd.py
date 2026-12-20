@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-VERSION = '5.1-low-latency'
+VERSION = '5.2-no-lockout'
 
 import os
 import sys
@@ -506,9 +506,17 @@ class PowerManager:
           * Resumes screen capture and input control immediately.
     """
 
-    def __init__(self, standby_timeout: float = 60.0, enabled: bool = True):
+    def __init__(
+        self,
+        standby_timeout: float = 60.0,
+        enabled: bool = True,
+        display_off: bool = False,
+        power_saver: bool = False,
+    ):
         self.standby_timeout = standby_timeout
         self.enabled = enabled
+        self.display_off = display_off
+        self.power_saver = power_saver
         self.os_name = platform.system()
         self.connected_clients: Set[str] = set()
         self.active_event = asyncio.Event()
@@ -580,14 +588,20 @@ class PowerManager:
             print(f'[{now_str()}] [POWER] Wi-Fi Standby disabled via flag.')
             return
         self._acquire_wakepy()
-        print(f'[{now_str()}] [POWER] Wi-Fi Standby armed ({int(self.standby_timeout)}s idle timeout).')
+        extras = []
+        if self.display_off:
+            extras.append('display-off')
+        if self.power_saver:
+            extras.append('power-saver')
+        mode_note = ', '.join(extras) if extras else 'safe mode: capture pause only, wakepy stays ON'
+        print(f'[{now_str()}] [POWER] Idle standby armed ({int(self.standby_timeout)}s timeout; {mode_note}).')
         if len(self.connected_clients) == 0:
             self._schedule_standby()
 
     def stop(self) -> None:
         self._cancel_standby_timer()
         self.active_event.set()
-        if self.in_standby and self.os_name == 'Windows':
+        if self.in_standby and self.power_saver and self.os_name == 'Windows':
             self._run_cmd(['powercfg', '/setactive', WIN_BALANCED_GUID])
         self._release_wakepy()
 
@@ -610,13 +624,20 @@ class PowerManager:
             return
         self.in_standby = True
         self.active_event.clear()  # Pause capture loops completely (0% CPU)
-        self._release_wakepy()
-        if self.os_name == 'Windows':
-            self._run_cmd(['powercfg', '/setactive', WIN_POWER_SAVER_GUID])
-        self._turn_off_display()
+        actions = ['capture paused']
+        if self.power_saver:
+            self._release_wakepy()
+            if self.os_name == 'Windows':
+                self._run_cmd(['powercfg', '/setactive', WIN_POWER_SAVER_GUID])
+            actions.append('power-saver ON')
+        else:
+            actions.append('wakepy kept ON')
+        if self.display_off:
+            self._turn_off_display()
+            actions.append('display off')
         print(
             f'[{now_str()}] [POWER] 0 viewers for {int(self.standby_timeout)}s -> '
-            f'WI-FI STANDBY (capture paused, wakepy released, display off; port {args.port} stays alive).'
+            f'IDLE STANDBY ({", ".join(actions)}; port {args.port} stays alive).'
         )
 
     def wake_up(self) -> None:
@@ -624,12 +645,13 @@ class PowerManager:
         was_standby = self.in_standby
         self.in_standby = False
         self._acquire_wakepy()
-        if self.os_name == 'Windows':
+        if was_standby and self.power_saver and self.os_name == 'Windows':
             self._run_cmd(['powercfg', '/setactive', WIN_BALANCED_GUID])
-        self._wake_display()
+        if was_standby and self.display_off:
+            self._wake_display()
         self.active_event.set()
         if was_standby:
-            print(f'[{now_str()}] [POWER] Viewer logged in -> ACTIVE mode (Balanced, wakepy ON, capture resumed).')
+            print(f'[{now_str()}] [POWER] Viewer logged in -> ACTIVE mode (wakepy ON, capture resumed).')
 
     def client_connected(self, client_id: str) -> None:
         self.connected_clients.add(client_id)
@@ -889,6 +911,9 @@ async def get__connect_view_ws(request: aiohttp.web.Request) -> aiohttp.web.Stre
                         if packet_type == 0x01:
                             if power_manager is not None and not power_manager.active_event.is_set():
                                 await power_manager.active_event.wait()
+                                # Force a fresh full frame immediately after resuming from idle standby
+                                last_frame = None
+                                last_hash = None
 
                             req_w = decode_int16(payload[0:2])
                             req_h = decode_int16(payload[2:4])
@@ -1049,7 +1074,9 @@ if __name__ == '__main__':
     parser.add_argument('--reset-password', action='store_true', default=False, help='prompt in terminal to reset and save password to .env')
     parser.add_argument('--setup-password-only', action='store_true', default=False, help='run password wizard if needed and exit')
     parser.add_argument('--standby-timeout', type=float, default=60.0, help='idle seconds with 0 viewers before Wi-Fi Standby (default: 60)')
-    parser.add_argument('--disable-standby', action='store_true', default=False, help='disable low-power Wi-Fi Standby mode')
+    parser.add_argument('--disable-standby', action='store_true', default=False, help='disable idle capture-pause standby')
+    parser.add_argument('--standby-display-off', action='store_true', default=False, help='opt-in: turn off monitor display on idle standby (may trigger OS lock screen)')
+    parser.add_argument('--standby-power-saver', action='store_true', default=False, help='opt-in: switch Windows to Power Saver and release wakepy on idle standby')
     parser.add_argument('--max-width', type=int, default=DEFAULT_MAX_WIDTH, help='max streamed frame width in px (default: 1280)')
     parser.add_argument('--max-height', type=int, default=DEFAULT_MAX_HEIGHT, help='max streamed frame height in px (default: 720)')
     args = parser.parse_args()
@@ -1078,6 +1105,8 @@ if __name__ == '__main__':
     power_manager = PowerManager(
         standby_timeout=args.standby_timeout,
         enabled=(not args.disable_standby),
+        display_off=args.standby_display_off,
+        power_saver=args.standby_power_saver,
     )
 
     # Set up server
