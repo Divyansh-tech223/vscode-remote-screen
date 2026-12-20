@@ -94,6 +94,6 @@ if command -v code >/dev/null 2>&1; then
 else
     echo "[5/5] VS Code (code command) not found. Starting server directly on port ${PORT}..."
     echo "      Open http://localhost:${PORT} in your browser."
-    echo "      Tip: Run \"./start.sh --reset-password\" anytime to change your password."
+    echo "      Tip: Run "./start.sh --reset-password" anytime to change your password."
     exec "$VENV_PYTHON" "$SERVER_SCRIPT" --port "$PORT" "$@"
 fi
