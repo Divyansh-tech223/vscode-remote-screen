@@ -1,182 +1,108 @@
-# VS Code Remote Screen
-
-One-command, password-protected remote desktop streamer with auto low-power **Wi-Fi Standby** for VS Code.
-
-Built on top of [`httprd`](https://github.com/bitrate16/httprd), this project keeps the fast single-port WebSocket screen streaming and full mouse/keyboard remote control engine intact while adding secure first-run password setup, automatic environment bootstrapping, energy-saving idle standby, and zero-friction VS Code port forwarding.
-
-![Demo](demo.png)
-
-## Repository Layout
-
+VS Code Remote Screen
+One-command, password-protected remote desktop streamer with H.264 WebCodecs live video, ultra-lean binary input, Windows system audio, and auto low-power Wi-Fi Standby for VS Code.
+Built on top of httprd, `v7.3-webcodecs` replaces slow snapshot-based streaming with true low-latency H.264 video decoded natively inside Chrome/Chromebook via WebCodecs (`VideoDecoder`) — zero installs required on the viewer device.
+Repository Layout
 ```text
 vscode-remote-screen/
-├── start.bat              # Windows one-command setup & launcher
+├── start.bat              # Windows one-command setup & launcher (auto-installs PyAV non-fatally)
+├── start-admin.bat        # Elevated Windows launcher (uses .venv & src\httprd.py on port 8000)
 ├── start.sh               # macOS / Linux one-command setup & launcher
-├── requirements.txt       # Python dependencies (aiohttp, pyautogui, Pillow, mss, wakepy, python-dotenv)
+├── setup_always_on.bat    # Opt-in Windows AC-only lid-close, sleep, Wi-Fi & CPU setup
+├── restore_power.bat      # Reversible undo script restoring Windows AC power defaults
+├── requirements.txt       # Core Python dependencies
 ├── .vscode/
 │   └── tasks.json         # Auto-starts src/httprd.py on port 8000 when opened in VS Code
 └── src/
-    ├── httprd.py          # Main remote desktop server (runs directly from any working directory)
-    ├── index.html         # Web viewer UI served by src/httprd.py
-    └── build.py           # Optional script to bundle src/httprd.py + src/index.html into one file
+    ├── httprd.py          # Main server (v7.3-webcodecs; runs from any working directory)
+    ├── index.html         # Web viewer UI (WebCodecs H.264 decoder + JPEG fallback + HUD)
+    └── build.py           # Optional single-file bundler
 ```
-
-> **Note:** `start.bat`, `start.sh`, and `.vscode/tasks.json` run **`src/httprd.py`** directly — no build step is required. `src/httprd.py` resolves `src/index.html` and the root `.env` file relative to its own location, so it works even if launched from a different working directory (such as `C:\Windows\System32` when running as Administrator).
-
-## What's New
-
-- **Hidden Terminal Password Setup**: On first run (or with `--reset-password`), prompts in your terminal using `getpass` (typed characters stay hidden), stores your password locally in `.env` in the repo root (git-ignored), and enforces it on both the web UI and WebSocket streams.
-- **One-Command Setup & Launcher (`start.bat` / `start.sh`)**: Always switches to the repository folder first (`pushd "%~dp0"` on Windows, `SCRIPT_DIR` on macOS/Linux), verifies `src/httprd.py` and `src/index.html` exist, checks for Python 3.8+ (auto-installing Python 3.12 via `winget` on Windows or `brew` on macOS if missing), creates `.venv`, installs `requirements.txt`, runs the password wizard, prints your OS power checklist, and opens VS Code with `.vscode/tasks.json` auto-starting port `8000`.
-- **Safe Idle Standby (0% Capture CPU, No Lockouts)**: Tracks active authenticated viewers. After **60 seconds** with 0 viewers, screen capture pauses completely on an `asyncio.Event` (0% capture CPU) while **keeping `wakepy` active** and **not** forcing display-off or Power Saver — preventing Windows Modern Standby lockouts and frozen `mss` captures when reconnecting. Users who want aggressive power saving can opt in with `--standby-display-off` and/or `--standby-power-saver`.
-- **Windows System Audio Loopback (`/connect_audio_ws`)**: Streams host output audio via `pyaudiowpatch` (WASAPI loopback, no virtual audio cable needed) as lean 24 kHz mono PCM16 (~48 KB/s) only while unmuted. Click **🔇 Audio** in the top-right HUD toolbar in Chrome to enable sound (0% audio CPU while muted or if unavailable; never blocks video).
-- **Safe Logging & Auth**: Uses timing-safe `hmac.compare_digest` checks, HttpOnly session cookies, and strips query strings from terminal request logs so passwords are never printed.
-
+> **Note:** `start.bat`, `start-admin.bat`, `start.sh`, and `.vscode/tasks.json` run **`src/httprd.py`** directly — no build step is required. Paths to `src/index.html` and root `.env` resolve relative to `src/httprd.py`, so launching from any working directory (including `C:\Windows\System32` as Administrator) works cleanly.
 ---
-
-## Quick Start (One Command)
-
-### Windows
-Double-click `start.bat` or run it from Command Prompt / PowerShell (works from any working directory, including Run as Administrator):
-
+What's New in `v7.3-webcodecs`
+Video Streaming (H.264 WebCodecs + Tuned JPEG Fallback)
+Live H.264 via PyAV (`0x08` binary packets): `start.bat` and `start.sh` automatically attempt a non-fatal binary-wheel install of PyAV (`pip install --prefer-binary av`). Startup auto-probes hardware encoders (`h264_nvenc` → `h264_qsv` → `h264_amf`) and falls back cleanly to `libx264` (`ultrafast`, `zerolatency`, `baseline`, `bf=0`, `slices=1`, `repeat-headers=1`, `2200 kbps` default, `vbv-maxrate=3200:vbv-bufsize=1000`) for crisp desktop text.
+Native Chrome/Chromebook Decoding: The browser viewer decodes Annex-B H.264 directly using WebCodecs (`VideoDecoder`) (`avc1.42E01F` / `avc1.4D401F` / `avc1.42001f`, `optimizeForLatency: true`, `prefer-hardware`) — zero viewer installs. Decoded `VideoFrame`s are closed immediately after painting to prevent GPU memory leaks.
+Cross-Version PyAV Keyframe Fix: Uses `av.video.frame.PictureType.I` (`AV_PICTURE_TYPE_I == 1`) instead of string `'I'`, ensuring compatibility across PyAV 10–14+ on Windows.
+Offscreen `frameCanvas` & Contain Scaling: Full frames and partial deltas composite onto a dedicated offscreen `frameCanvas` and clear/scale to the display canvas with aspect-ratio-preserving contain math (eliminates nested/double-taskbar artifacts across resolution changes). `0x08` carries the real host dimensions so mouse clicks map accurately at any stream scale.
+Automatic Tuned JPEG Fallback: If PyAV isn't installed, the browser lacks `VideoDecoder`, `VideoDecoder` hits 3 consecutive errors, or H.264 stalls for 5 seconds, the session automatically switches to `0x07` JPEG (`min_quality=45`, `min_scale=0.75`, `target_byte_budget=65000`, RTT congestion threshold `> 350 ms` so steady dev-tunnel pings stay sharp).
+Keepalives & Stability Over Dev Tunnels
+WebSocket Heartbeat: `heartbeat=15.0` enabled on `/connect_view_ws`, `/connect_input_ws`, and `/connect_audio_ws`.
+Static Keepalive & Backpressure: Emits a tiny P-frame every `1.5s` on idle screens so VS Code dev tunnels never stall, and skips captures whenever the TCP write buffer exceeds `96 KB` so latency never snowballs.
+Auto-Recovery Watchdog: Client re-arms a `2.5s` H.264 watchdog on every packet (requests an immediate `0x09` IDR keyframe at `2.5s`, auto-falls back to JPEG at `5s` total silence). `decodeQueueSize > 3` sheds stale deltas automatically.
+Input, Audio & Security
+Ultra-Lean 3-Byte Binary Keystrokes: `keydown` (`0x0A`) and `keyup` (`0x0B`) ship immediately with `0 ms` timer delay (`3 bytes` for single-character keys vs `12+ bytes` JSON). Any queued `0x03` mouse events are flushed right before a binary keystroke to preserve strict click+key ordering.
+Windows `SendInput` Fast Path: Uses 64-bit-safe `ctypes` `SendInput` (explicit `argtypes`/`restype`, `ULONG_PTR`, numpad & `numlock` extended-key support) with clean `pyautogui` fallback, non-blocking ordered `input_queue`, safe disconnect cancellation, `_safe_coord` / `math.isfinite` guards, and sticky-modifier release on blur/disconnect.
+Windows System Audio Loopback (`/connect_audio_ws`): Optional WASAPI loopback via `pyaudiowpatch` (24 kHz mono PCM16, ~48 KB/s, no virtual audio cable needed). Click 🔇 Audio in the HUD to toggle sound (`0%` audio CPU when muted).
+Hidden Password Auth & Safe Logging: First-run hidden `getpass` prompt saves `REMOTE_PASSWORD` to `.env` (git-ignored). Uses HttpOnly session cookies, timing-safe `hmac.compare_digest`, and strips query strings from terminal logs.
+Safe Idle Standby: After 60 seconds with 0 viewers, screen capture pauses on an `asyncio.Event` (`0%` capture CPU) while keeping `wakepy` active — no forced display-off or Power Saver lockouts unless you opt in with `--standby-display-off` / `--standby-power-saver`.
+---
+Quick Start (One Command)
+Windows
+Double-click `start.bat` (or run `start-admin.bat` for elevated access to admin windows):
 ```bat
 start.bat
 ```
-
-#### If Windows 11 Smart App Control Blocks `start.bat`
-If Windows shows **"Smart App Control blocked a file that may be unsafe"** when downloading the ZIP from GitHub, **do not turn off Smart App Control permanently**. Use either option below:
-
-- **Option A — Unblock the file (recommended):**
-  1. Right-click `start.bat` → **Properties** → check **Unblock** → **OK** *(or right-click the downloaded `.zip` and check **Unblock** before extracting)*.
-  2. Or open PowerShell in the extracted folder and run:
-     ```powershell
-     Unblock-File -Path .\start.bat
-     ```
-- **Option B — Run from Command Prompt:**
-  1. Open the extracted folder in File Explorer, click the address bar, type `cmd`, and press **Enter**.
-  2. Run `start.bat` in the Command Prompt window.
-
-### macOS / Linux
-Make the launcher executable once, then run it:
-
+If Windows 11 Smart App Control Blocks `start.bat`
+If Windows shows "Smart App Control blocked a file that may be unsafe", do not turn off Smart App Control permanently. Use either option below:
+Option A — Unblock (recommended): Right-click `start.bat` → Properties → check Unblock → OK (or unblock the `.zip` before extracting), or run in PowerShell:
+```powershell
+  Unblock-File -Path .\start.bat
+  ```
+Option B — Command Prompt: Click the File Explorer address bar in the extracted folder, type `cmd`, press Enter, and run `start.bat`.
+macOS / Linux
 ```bash
 chmod +x start.sh
 ./start.sh
 ```
-
-On the first run, the launcher will:
-1. Switch to the repository folder and verify `src/httprd.py` and `src/index.html` are present.
-2. Check for **Python 3.8+** (and install it via `winget` on Windows or `brew` on macOS if missing).
-3. Create a local **`.venv`** virtual environment and install all packages from `requirements.txt`.
-4. Ask you to **create and confirm a hidden password** (saved to `.env` in the repo root, ignored by Git).
-5. Print the **2 OS Power Settings** checklist and offer to open your system power settings window.
-6. Open the folder in **VS Code** (if `code` is installed) and auto-start `src/httprd.py` on port **`8000`**, or start the server directly in the terminal if VS Code isn't installed.
-
-> **Resetting your password later:** Run `start.bat --reset-password` (Windows) or `./start.sh --reset-password` (macOS/Linux), or run `.venv\Scripts\python.exe src\httprd.py --reset-password`.
-
+On first run, the launcher verifies `src/httprd.py` and `src/index.html`, checks Python 3.8+, creates `.venv`, installs `requirements.txt`, attempts a non-fatal binary-wheel install of PyAV (`av`), prompts for a hidden password (saved to `.env`), shows your power-settings reminder, and opens VS Code with `.vscode/tasks.json` auto-starting port `8000`.
+> **Reset password anytime:** Run `start.bat --reset-password` or `./start.sh --reset-password`.
 ---
-
-## Manual Setup & Troubleshooting
-
-If you prefer to install dependencies and launch manually (without `start.bat` / `start.sh`):
-
-**Windows:**
+Hours After Closing the Laptop Lid (Windows)
+Two optional, reversible helper scripts are included (AC plugged-in settings only — battery settings are untouched):
+`setup_always_on.bat` — sets:
+Lid close action (AC): Do nothing
+Sleep & Hibernate (AC): Never
+Wireless adapter power saving (AC): Maximum Performance
+CPU min/max state (AC): 25% / 100%
+`restore_power.bat` — restores Windows AC defaults (Lid = Sleep, Sleep = 15 min, Hibernate = 180 min, Wi-Fi = Low Power Saving, CPU = 5% / 100%).
+> **Thermal & Safety Warning:** Keep the laptop **plugged in** on a hard, flat, ventilated surface. Never leave a running laptop with the lid closed inside a bag, bed, or enclosed space.
+>
+> **Windows Lock Screen Limitation (Secure Desktop):** Because `src/httprd.py` runs in your normal Windows user session (`mss` / `pyautogui`), it **cannot view or unlock the real Windows Lock Screen** (Winlogon / UAC secure desktop). For unattended lid-closed access on a trusted home network, disable automatic lock in *Settings → Accounts → Sign-in options*, or pair with a system-level service (such as **Chrome Remote Desktop** or **Sunshine + Moonlight**) if true lock-screen unlock is required.
+---
+Connecting Remotely (VS Code Dev Tunnel vs. Local LAN)
+In VS Code's Ports tab, verify port `8000` is forwarded.
+Right-click port `8000` → Port Visibility → Public and open the generated `https://...-8000.devtunnels.ms` URL on your Chromebook or phone.
+Sign in with the password you created. The HUD in the top-right corner shows your active codec (`H.264` or `JPEG`), FPS, RTT, and throughput.
+> **Fastest Latency at Home:** On the same Wi-Fi network, connect directly to **`http://<HOST_LOCAL_IP>:8000`** (e.g., `http://192.168.x.x:8000`) to bypass the cloud relay.
+---
+Manual Setup & Troubleshooting
+Windows:
 ```bat
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip install --prefer-binary av
 .venv\Scripts\python.exe src\httprd.py --port 8000
 ```
-
-**macOS / Linux:**
+macOS / Linux:
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install --prefer-binary av
 .venv/bin/python src/httprd.py --port 8000
 ```
-
-Common issues:
-- **`Server script not found: src\httprd.py`**: Make sure you extracted the **entire** repository archive including the `src/` folder (`src/httprd.py` and `src/index.html`).
-- **Launched from `C:\Windows\System32`**: Both `start.bat` (`pushd "%~dp0"`) and `src/httprd.py` (resolving paths from `__file__`) handle this automatically.
-- **VS Code task fails to start `.venv\Scripts\python.exe`**: Run `start.bat` (or the manual setup commands above) once first to create `.venv` and install `requirements.txt`.
-- **Automatic VS Code task doesn't start**: When VS Code asks to allow automatic tasks for the folder, click **Allow and Run**. You can also start it anytime from **Terminal → Run Task… → Start VS Code Remote Screen (Port 8000)**.
-
----
-
-## Required OS Power Settings (2 Changes)
-
-For reliable 24/7 reachability in low-power Wi-Fi Standby, change these **2 settings** on the host computer:
-
-1. **Plugged-In Sleep** → **Never**
-2. **Lid Close Action** (laptops) → **Do Nothing**
-
-When you run `start.bat` or `./start.sh`, you'll be asked if you want to open the settings window automatically:
-- **Windows:** opens `control powercfg.cpl` (Choose what closing the lid does / Change plan settings).
-- **macOS:** opens **Battery Settings** (`System Settings → Battery`).
-
----
-
-## Make Port 8000 Public in VS Code
-
-1. After `start.bat` or `./start.sh` opens VS Code, the **VS Code Remote Screen** task starts `src/httprd.py` automatically on port `8000`.
-2. Open the **Ports** tab in the bottom panel of VS Code.
-3. If port `8000` isn't listed yet, click **Forward a Port** and enter `8000`.
-4. **Right-click port `8000` → Port Visibility → Public**.
-5. Copy the generated `https://...-8000.app.github.dev` (or Dev Tunnel) URL.
-
----
-
-## Connect Across Different Wi-Fi Networks
-
-With VS Code Port Forwarding set to **Public**, you can reach your host computer from any phone, tablet, or laptop on a completely different Wi-Fi or cellular network — no router port forwarding or VPN required:
-
-1. Open the copied VS Code **Forwarded Address** URL in any modern browser.
-2. Enter the password you created during first-time setup on the sign-in screen.
-3. If the host was in **Wi-Fi Standby**, the display wakes automatically, Balanced power mode is restored, and your live desktop appears with full mouse and keyboard control.
-4. When you close all viewer tabs, the server waits 60 seconds and automatically drops back into **Wi-Fi Standby** (0% capture CPU, screen off).
-
-> **Tip:** To also connect inside your local home Wi-Fi without VS Code, visit `http://<HOST_LOCAL_IP>:8000` in your browser.
-
----
-
-
----
-
-## Hitting 30+ FPS (Dev Tunnel vs. LAN vs. Sunshine/Moonlight)
-
-v6.0 replaces the old 1-in-flight ACK loop (which capped FPS at `1000 / RTT_ms` ≈ 5 FPS over a 200ms VS Code dev tunnel) with a **pipelined credit-based sliding window** (`Win: Auto`, 2–6 frames in flight), **drop-stale-frames rendering**, a **48×27 thumbnail hash** (400× less CPU than hashing raw 720p frames), **`4:2:0` chroma subsampling**, optional **`simplejpeg`** acceleration, and a **`Gaming 30`** preset (`960×540`, Q40, `NEAREST` resize, skip diff).
-
-Realistic expectations by connection type:
-
-| Connection | Expected FPS | Latency | Best For |
-| --- | --- | --- | --- |
-| **VS Code Dev Tunnel** (TCP relay) | **~15–30+ FPS** *(depending on relay bandwidth)* | ~80–200 ms | Turn-based, strategy, indie games, remote desktop |
-| **Home Wi-Fi / LAN** (`http://<IP>:8000`) | **30–60 FPS** | ~10–35 ms | Most casual & action games |
-| **Sunshine + Moonlight / Parsec** *(hardware H.264/HEVC over UDP)* | **60 FPS** | **~10–30 ms** | Fast shooters & competitive gaming |
-
-### Optional 3–6× Faster JPEG Encoding
-`requirements.txt` stays lightweight so `start.bat` always installs cleanly. For extra encoding speed (if you have prebuilt wheels for your Python version), run inside `.venv`:
-
-```bat
-.venv\Scripts\python.exe -m pip install simplejpeg numpy
-```
-
-`src/httprd.py` automatically detects `simplejpeg` (`fastdct=True`, `4:2:0`) and falls back to Pillow `4:2:0` JPEG if not installed.
-
-## Security Notes
-
-- **Never commit `.env` or `.venv/`** — both are excluded by `.gitignore`.
-- Your password is never shown while typing in the terminal and never logged in server output.
-- Unauthenticated HTTP requests receive the sign-in page (`401`), and unauthenticated WebSocket connections are rejected immediately with close code `4001`.
-- Because port `8000` is exposed through a Public VS Code tunnel, always choose a strong, unique password.
-
----
-
-## CLI Options
-
+Reading Terminal Logs (`[VIDEO]` / `[CLIENT]`)
+`[VIDEO] Client requested H.264 -> ACTIVE (libx264)` — host detected PyAV H.264 encoder.
+`[CLIENT] WebCodecs H.264 active (codec=avc1.42E01F)` — Chromebook hardware/native decoder initialized.
+`[VIDEO] First H.264 frame sent! enc=libx264 screen=1920x1200 stream=1152x720 key=True bytes=...` — real H.264 frames are flowing.
+`[CLIENT] Falling back to JPEG: ...` — automatic safe fallback (check if PyAV installed cleanly inside `.venv`).
+Any client JS error is also forwarded to your Windows terminal via `POST /client_log` (no Chromebook DevTools needed) and displayed briefly in a red banner.
+CLI Options
 ```text
 python src/httprd.py [options]
 
   --port {1..65535}       Server port (default: 8000)
-  --password PASSWORD     Override password from .env (avoid on shared machines)
+  --password PASSWORD     Override password from .env
   --view_password PASS    Optional view-only password
   --fullscreen            Capture all connected monitors
   --reset-password        Prompt in terminal to set a new password in .env
@@ -188,15 +114,9 @@ python src/httprd.py [options]
   --max-width PX          Max streamed frame width (default: 1280)
   --max-height PX         Max streamed frame height (default: 720)
 ```
-
-## Optional: Build Single-File Bundle
-
-If you want to generate a standalone bundled `httprd.py` with `src/index.html` embedded inside:
-
-```bash
-cd src && python3 build.py
-```
-
-## License
-
-Licensed under the **GNU General Public License v3.0 (GPLv3)** — see [`LICENSE`](LICENSE) for details. Based on original work by `bitrate16` (`httprd`).
+Security Notes
+Never commit `.env` or `.venv/` — both are excluded by `.gitignore`.
+Unauthenticated HTTP requests return `401` (sign-in page); unauthenticated WebSocket connections close immediately with code `4001`.
+Because port `8000` is exposed through a Public VS Code dev tunnel, always use a strong, unique password.
+License
+Licensed under the GNU General Public License v3.0 (GPLv3) — see LICENSE. Based on original work by `bitrate16` (`httprd`).
